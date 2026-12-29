@@ -3,12 +3,12 @@
 // Built with 100% pure Go standard library (`0` external modules in `go.mod`,
 // `CGO_ENABLED=0`) for `FROM scratch` containers (`USER 65532:65532`,
 // `readOnlyRootFilesystem: true`) and fast local developer workflows:
-//   1. Pre-compressed `.br` (Brotli) + `.zst` (Zstandard) + `.gz` (Gzip) sidecar
-//      negotiation + pooled stdlib live gzip + `-precompress` build-time generator
-//   2. Chunk-safe SPA routing (`-spa`: immutable `/assets/*`, strict 404 on missing chunks)
-//   3. Build-Once-Deploy-Anywhere RAM-only `PUBLIC_*` ENV injection (`window.__ENV__` + `/__env.js`)
-//   4. Per-IP token-bucket rate limiting, RE2 regex rewrites, and multi-backend LB pools
-//   5. Built-in `-probe` Docker HEALTHCHECK client for `FROM scratch` (no curl/wget needed)
+//  1. Pre-compressed `.br` (Brotli) + `.zst` (Zstandard) + `.gz` (Gzip) sidecar
+//     negotiation + pooled stdlib live gzip + `-precompress` build-time generator
+//  2. Chunk-safe SPA routing (`-spa`: immutable `/assets/*`, strict 404 on missing chunks)
+//  3. Build-Once-Deploy-Anywhere RAM-only `PUBLIC_*` ENV injection (`window.__ENV__` + `/__env.js`)
+//  4. Per-IP token-bucket rate limiting, RE2 regex rewrites, and multi-backend LB pools
+//  5. Built-in `-probe` Docker HEALTHCHECK client for `FROM scratch` (no curl/wget needed)
 package main
 
 import (
@@ -345,7 +345,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 			sidecar := filePath + cand.ext
 			if scInfo, err := os.Lstat(sidecar); err == nil && scInfo.Mode().IsRegular() {
 				if scFile, err := os.Open(sidecar); err == nil {
-					defer scFile.Close()
+					defer func() { _ = scFile.Close() }()
 					h.Set("Content-Encoding", cand.name)
 					h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
 					h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
@@ -366,7 +366,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 				writeNotFound(w, r, cfg.EnableCORS)
 				return
 			}
-			defer rawFile.Close()
+			defer func() { _ = rawFile.Close() }()
 			h.Set("Content-Encoding", "gzip")
 			h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
 			setNote(w, "gzip-live")
@@ -396,7 +396,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 		writeNotFound(w, r, cfg.EnableCORS)
 		return
 	}
-	defer rawFile.Close()
+	defer func() { _ = rawFile.Close() }()
 	http.ServeContent(w, r, fi.Name(), fi.ModTime(), rawFile)
 }
 

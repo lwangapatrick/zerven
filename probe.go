@@ -27,7 +27,7 @@ func RunHealthProbe(target string, timeout time.Duration) error {
 	if err != nil {
 		return fmt.Errorf("probe %s failed: %w", target, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("probe %s returned non-2xx status %d", target, resp.StatusCode)

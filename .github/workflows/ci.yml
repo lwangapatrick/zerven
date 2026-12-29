@@ -26,6 +26,11 @@ jobs:
             exit 1
           fi
 
+      - name: Run golangci-lint Static Analysis
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16
+
       - name: Run go vet & Race-Detector Unit Tests
         run: |
           go vet ./...
