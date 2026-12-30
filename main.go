@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.1.0"
+	version           = "1.2.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -718,6 +718,9 @@ EXAMPLES:
   # 5. Self-contained Docker HEALTHCHECK inside FROM scratch (no curl/wget needed!)
   zerven -probe http://127.0.0.1:8080/healthz
 
+  # 6. Scaffold a 0-CVE FROM scratch Dockerfile + zerven.json in any frontend repo
+  zerven init
+
 FLAGS:
 `, version, runtime.GOOS, runtime.GOARCH)
 	flag.PrintDefaults()
@@ -740,6 +743,7 @@ func reorderArgsForStdlibFlag(args []string) []string {
 		"-burst": true, "--burst": true,
 		"-precompress": true, "--precompress": true,
 		"-probe": true, "--probe": true,
+		"-init": true, "--init": true,
 		"-tls-cert": true, "--tls-cert": true,
 		"-tls-key": true, "--tls-key": true,
 		"-env-prefix": true, "--env-prefix": true,
@@ -800,21 +804,46 @@ func main() {
 
 	precompressFlag := flag.String("precompress", "", "Pre-compress eligible text assets (>= 1 KB) in directory and exit")
 	probeFlag := flag.String("probe", "", "Run HTTP healthcheck probe against URL (e.g. http://127.0.0.1:8080/healthz) and exit 0/1")
+	initFlag := flag.String("init", "", "Scaffold a 0-CVE FROM scratch Dockerfile, .dockerignore & zerven.json in directory (or run: zerven init)")
+	forceFlag := flag.Bool("force", false, "Overwrite existing files when running zerven init / -init")
 	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2)")
 	tlsKeyFlag := flag.String("tls-key", "", "Path to TLS private key PEM")
 	versionFlag := flag.Bool("version", false, "Print version and Go toolchain info")
 
-	// Allow bare `-probe` at end of args with default URL `http://127.0.0.1:8080/healthz`.
-	rawArgs := os.Args[1:]
+	// Allow `zerven init [dir]`, bare `-init`, and bare `-probe` with sensible defaults.
+	rawArgs := append([]string(nil), os.Args[1:]...)
+	if len(rawArgs) > 0 && rawArgs[0] == "init" {
+		rawArgs[0] = "-init"
+	}
 	for i, a := range rawArgs {
 		if (a == "-probe" || a == "--probe") && (i+1 == len(rawArgs) || strings.HasPrefix(rawArgs[i+1], "-")) {
 			rawArgs[i] = "-probe=http://127.0.0.1:8080/healthz"
+		}
+		if (a == "-init" || a == "--init") && (i+1 == len(rawArgs) || strings.HasPrefix(rawArgs[i+1], "-")) {
+			rawArgs[i] = "-init=."
 		}
 	}
 	_ = flag.CommandLine.Parse(reorderArgsForStdlibFlag(rawArgs))
 
 	if *versionFlag {
 		fmt.Printf("zerven v%s (%s %s/%s, zero-deps stdlib)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return
+	}
+
+	if *initFlag != "" {
+		res, err := RunInit(*initFlag, *forceFlag)
+		if err != nil {
+			log.Fatalf("init failed: %v", err)
+		}
+		fmt.Printf("zerven init: detected %s (output=%q spa=%v env-prefix=%q)\n",
+			res.Framework, res.OutputDir, res.SPAMode, res.EnvPrefix)
+		for _, c := range res.Created {
+			fmt.Printf("  + created %s\n", c)
+		}
+		for _, s := range res.Skipped {
+			fmt.Printf("  ~ skipped %s (already exists; pass -force to overwrite)\n", s)
+		}
+		fmt.Println("Next: docker build -t my-app . && docker run --rm --read-only -p 8080:8080 my-app")
 		return
 	}
 
