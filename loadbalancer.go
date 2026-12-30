@@ -30,6 +30,7 @@ type UpstreamPool struct {
 	HealthPath     string
 	HealthInterval time.Duration
 	DebugHeaders   bool
+	TrustProxy     bool
 	transport      *http.Transport
 	nodes          []*upstreamNode
 	rrCounter      atomic.Uint64
@@ -54,7 +55,7 @@ func newPooledUpstreamTransport() *http.Transport {
 	}
 }
 
-func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders bool) (*UpstreamPool, error) {
+func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy bool) (*UpstreamPool, error) {
 	if !strings.HasPrefix(prefix, "/") {
 		return nil, fmt.Errorf("proxy prefix %q must start with '/'", prefix)
 	}
@@ -73,6 +74,7 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		HealthPath:     strings.TrimSpace(healthPath),
 		HealthInterval: healthInterval,
 		DebugHeaders:   debugHeaders,
+		TrustProxy:     trustProxy,
 		transport:      tr,
 		stopCh:         make(chan struct{}),
 	}
@@ -95,10 +97,26 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 
 		rp := httputil.NewSingleHostReverseProxy(u)
 		rp.Transport = tr
+		rp.FlushInterval = -1 // Immediate chunk flushing for SSE (text/event-stream) & streaming APIs
 		origDirector := rp.Director
 		rp.Director = func(req *http.Request) {
+			incomingHost := req.Host
+			incomingTLS := req.TLS != nil
+			priorFwdHost := strings.TrimSpace(req.Header.Get("X-Forwarded-Host"))
+			priorFwdProto := strings.TrimSpace(req.Header.Get("X-Forwarded-Proto"))
 			origDirector(req)
-			req.Header.Set("X-Forwarded-Host", req.Host)
+			if trustProxy && priorFwdHost != "" {
+				req.Header.Set("X-Forwarded-Host", priorFwdHost)
+			} else if incomingHost != "" {
+				req.Header.Set("X-Forwarded-Host", incomingHost)
+			}
+			if trustProxy && priorFwdProto != "" {
+				req.Header.Set("X-Forwarded-Proto", priorFwdProto)
+			} else if incomingTLS {
+				req.Header.Set("X-Forwarded-Proto", "https")
+			} else {
+				req.Header.Set("X-Forwarded-Proto", "http")
+			}
 		}
 		if debugHeaders {
 			rp.ModifyResponse = func(resp *http.Response) error {
@@ -198,8 +216,19 @@ func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool) *upstreamNode {
 	return nil
 }
 
+func isUpgradeRequest(r *http.Request) bool {
+	return strings.TrimSpace(r.Header.Get("Upgrade")) != ""
+}
+
 func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	idempotent := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
+	upgrade := isUpgradeRequest(r)
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	if upgrade {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
+
+	idempotent := (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !upgrade
 	maxAttempts := 1
 	if idempotent && len(p.nodes) > 1 {
 		maxAttempts = len(p.nodes)
@@ -245,7 +274,7 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "service unavailable: all upstream backends failed", http.StatusServiceUnavailable)
 }
 
-func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders bool) ([]*UpstreamPool, error) {
+func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy bool) ([]*UpstreamPool, error) {
 	var pools []*UpstreamPool
 	for _, spec := range specs {
 		spec = strings.TrimSpace(spec)
@@ -258,7 +287,7 @@ func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval
 		}
 		prefix := strings.TrimSpace(spec[:eq])
 		targets := strings.Split(spec[eq+1:], ",")
-		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders)
+		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders, trustProxy)
 		if err != nil {
 			for _, existing := range pools {
 				existing.Close()
