@@ -1,21 +1,41 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (sb *syncBuffer) Write(p []byte) (int, error) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.buf.Write(p)
+}
+
+func (sb *syncBuffer) String() string {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.buf.String()
+}
 
 func writeTestFile(t *testing.T, root, rel, content string) {
 	t.Helper()
@@ -385,6 +405,166 @@ func TestMultiBackendLoadBalancerFailoverAndHealthRecovery(t *testing.T) {
 		if rec.Body.String() != "backend-2" {
 			t.Fatalf("expected traffic routed away from unhealthy b1, got %q", rec.Body.String())
 		}
+	}
+}
+
+func TestReverseProxyWebSocketUpgradeSSEStreamingAndForwardedProto(t *testing.T) {
+	var logBuf syncBuffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logBuf)
+
+	root := t.TempDir()
+	writeTestFile(t, root, "index.html", "<h1>App</h1>")
+
+	releaseSecondSSEChunk := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ws":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijacker", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+			_ = rw.Flush()
+			msg, err := rw.ReadString('\n')
+			if err != nil {
+				return
+			}
+			_, _ = rw.WriteString("pong:" + msg)
+			_ = rw.Flush()
+
+		case "/api/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			fl, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, "data: chunk-1\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			<-releaseSecondSSEChunk
+			_, _ = io.WriteString(w, "data: chunk-2\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+
+		case "/api/echo-headers":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"proto": r.Header.Get("X-Forwarded-Proto"),
+				"host":  r.Header.Get("X-Forwarded-Host"),
+			})
+		}
+	}))
+	defer upstream.Close()
+
+	// 1. Default TrustProxy=false: WebSockets + SSE work WITH JSON access logging active, and spoofed X-Forwarded-Proto is sanitized.
+	rt, err := NewServerRuntime(Config{
+		RootDir:    root,
+		Quiet:      false,
+		LogFormat:  "json",
+		TrustProxy: false,
+		ProxyRules: []string{"/api/=" + upstream.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	proxySrv := httptest.NewServer(rt.Handler)
+	defer proxySrv.Close()
+
+	// 1a. Bidirectional 101 Switching Protocols WebSocket upgrade through statusRecorder
+	rawConn, err := net.DialTimeout("tcp", strings.TrimPrefix(proxySrv.URL, "http://"), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	_, _ = io.WriteString(rawConn, "GET /api/ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	br := bufio.NewReader(rawConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101 Switching Protocols") {
+		_ = rawConn.Close()
+		t.Fatalf("expected 101 Switching Protocols, got %q (err=%v)", statusLine, err)
+	}
+	for {
+		hdrLine, err := br.ReadString('\n')
+		if err != nil || hdrLine == "\r\n" {
+			break
+		}
+	}
+	_, _ = io.WriteString(rawConn, "hello-ws\n")
+	wsReply, err := br.ReadString('\n')
+	_ = rawConn.Close()
+	if err != nil || strings.TrimSpace(wsReply) != "pong:hello-ws" {
+		t.Fatalf("websocket roundtrip = %q (err=%v), want pong:hello-ws", wsReply, err)
+	}
+
+	// Wait briefly for server handler goroutine to write the 101 JSON access log entry.
+	time.Sleep(30 * time.Millisecond)
+	if !strings.Contains(logBuf.String(), `"status":101`) {
+		t.Fatalf("expected JSON access log to record status 101 for upgraded connection, got %s", logBuf.String())
+	}
+
+	// 1b. SSE streaming flushes chunk-1 immediately before upstream finishes chunk-2
+	sseResp, err := http.Get(proxySrv.URL + "/api/stream")
+	if err != nil {
+		t.Fatalf("GET /api/stream: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	sseReader := bufio.NewReader(sseResp.Body)
+	firstChunk, err := sseReader.ReadString('\n')
+	if err != nil || strings.TrimSpace(firstChunk) != "data: chunk-1" {
+		close(releaseSecondSSEChunk)
+		t.Fatalf("first SSE line = %q (err=%v), want 'data: chunk-1' before stream closes", firstChunk, err)
+	}
+	close(releaseSecondSSEChunk)
+	restBytes, _ := io.ReadAll(sseReader)
+	if !strings.Contains(string(restBytes), "data: chunk-2") {
+		t.Fatalf("remaining SSE stream missing chunk-2: %q", string(restBytes))
+	}
+
+	// 1c. Untrusted spoofed X-Forwarded-Proto/Host overwritten when TrustProxy=false
+	spoofReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/api/echo-headers", nil)
+	spoofReq.Host = "app.example.com"
+	spoofReq.Header.Set("X-Forwarded-Proto", "https")
+	spoofReq.Header.Set("X-Forwarded-Host", "evil.example.org")
+	spoofResp, err := http.DefaultClient.Do(spoofReq)
+	if err != nil {
+		t.Fatalf("GET /api/echo-headers: %v", err)
+	}
+	var echoed map[string]string
+	_ = json.NewDecoder(spoofResp.Body).Decode(&echoed)
+	_ = spoofResp.Body.Close()
+	if echoed["proto"] != "http" || echoed["host"] != "app.example.com" {
+		t.Fatalf("TrustProxy=false failed to sanitize spoofed forwarded headers: %v", echoed)
+	}
+
+	// 2. TrustProxy=true preserves outer L7 ingress X-Forwarded-Proto & X-Forwarded-Host
+	rtTrusted, err := NewServerRuntime(Config{
+		RootDir:    root,
+		Quiet:      true,
+		TrustProxy: true,
+		ProxyRules: []string{"/api/=" + upstream.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtTrusted.Close()
+
+	recTrusted := httptest.NewRecorder()
+	reqTrusted := httptest.NewRequest(http.MethodGet, "http://internal-pod:8080/api/echo-headers", nil)
+	reqTrusted.Header.Set("X-Forwarded-Proto", "https")
+	reqTrusted.Header.Set("X-Forwarded-Host", "app.example.com")
+	rtTrusted.Handler.ServeHTTP(recTrusted, reqTrusted)
+	var echoedTrusted map[string]string
+	_ = json.Unmarshal(recTrusted.Body.Bytes(), &echoedTrusted)
+	if echoedTrusted["proto"] != "https" || echoedTrusted["host"] != "app.example.com" {
+		t.Fatalf("TrustProxy=true did not preserve outer forwarded headers: %v", echoedTrusted)
 	}
 }
 

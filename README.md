@@ -24,7 +24,7 @@
 | **RAM-only runtime `PUBLIC_*` `ENV` injection (`readOnlyRootFilesystem: true`)** | Needs `/bin/sh` + writable `envsubst` | Not built-in | **Built-in (`-env-prefix PUBLIC_` + `/__env.js`)** |
 | **Pre-compressed `.br` + `.zst` + `.gz` build & zero-CPU serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
-| **Per-IP rate-limiting & multi-backend `/api/` failover pools** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`)** |
+| **Per-IP rate-limiting & multi-backend `/api/` failover pools (WebSocket & SSE ready)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`)** |
 
 ---
 
