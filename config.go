@@ -22,6 +22,7 @@ type fileConfig struct {
 	LogFormat         *string   `json:"log-format"`
 	ImmutablePrefixes *[]string `json:"immutable"`
 	ProxyRules        *[]string `json:"proxy"`
+	ProxyStrip        *bool     `json:"proxy-strip"`
 	LBStrategy        *string   `json:"lb-strategy"`
 	LBHealthPath      *string   `json:"lb-health-path"`
 	LBHealthInterval  *string   `json:"lb-health-interval"`
@@ -32,6 +33,8 @@ type fileConfig struct {
 	EnvPrefix         *string   `json:"env-prefix"`
 	EnvGlobal         *string   `json:"env-global"`
 	DebugHeaders      *bool     `json:"debug-headers"`
+	Watch             *bool     `json:"watch"`
+	HTTPS             *bool     `json:"https"`
 }
 
 func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
@@ -76,6 +79,7 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 	useFileValue(explicit["log-format"], &cfg.LogFormat, file.LogFormat)
 	useFileValue(explicit["immutable"], &cfg.ImmutablePrefixes, file.ImmutablePrefixes)
 	useFileValue(explicit["proxy"], &cfg.ProxyRules, file.ProxyRules)
+	useFileValue(explicit["proxy-strip"], &cfg.ProxyStrip, file.ProxyStrip)
 	useFileValue(explicit["lb-strategy"], &cfg.LBStrategy, file.LBStrategy)
 	useFileValue(explicit["lb-health-path"], &cfg.LBHealthPath, file.LBHealthPath)
 	useFileValue(explicit["rewrite"], &cfg.RewriteSpecs, file.RewriteSpecs)
@@ -85,6 +89,8 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 	useFileValue(explicit["env-prefix"], &cfg.EnvPrefix, file.EnvPrefix)
 	useFileValue(explicit["env-global"], &cfg.EnvGlobal, file.EnvGlobal)
 	useFileValue(explicit["debug-headers"], &cfg.DebugHeaders, file.DebugHeaders)
+	useFileValue(explicit["watch"], &cfg.Watch, file.Watch)
+	useFileValue(explicit["https"], &cfg.HTTPS, file.HTTPS)
 	if flags.NArg() > 0 {
 		cfg.RootDir = flags.Arg(0)
 	}

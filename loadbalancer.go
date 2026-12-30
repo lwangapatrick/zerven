@@ -20,12 +20,13 @@ type upstreamNode struct {
 	proxy    *httputil.ReverseProxy
 }
 
-// UpstreamPool routes a path prefix across 1..N upstream HTTP servers using
+// UpstreamPool routes a path prefix across 1..N upstream HTTP/HTTPS servers using
 // round-robin or least-connections, with passive failover, active health probes,
-// and a high-concurrency pooled HTTP transport (avoiding Go's DefaultTransport
-// MaxIdleConnsPerHost=2 bottleneck).
+// upstream Host/SNI alignment, optional path-prefix stripping, and a high-concurrency
+// pooled HTTP transport.
 type UpstreamPool struct {
 	Prefix         string
+	StripPrefix    bool
 	Strategy       string // "round-robin" or "least-conn"
 	HealthPath     string
 	HealthInterval time.Duration
@@ -55,7 +56,59 @@ func newPooledUpstreamTransport() *http.Transport {
 	}
 }
 
-func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy bool) (*UpstreamPool, error) {
+func stripMatchedPrefix(reqPath, prefix string) string {
+	trimmedPrefix := strings.TrimSuffix(prefix, "/")
+	if trimmedPrefix == "" {
+		if reqPath == "" {
+			return "/"
+		}
+		return reqPath
+	}
+	if reqPath == trimmedPrefix {
+		return "/"
+	}
+	if strings.HasPrefix(reqPath, trimmedPrefix+"/") {
+		rest := reqPath[len(trimmedPrefix):]
+		if rest == "" {
+			return "/"
+		}
+		return rest
+	}
+	return reqPath
+}
+
+func joinUpstreamBaseAndRest(basePath, restPath string) string {
+	if basePath == "" || basePath == "/" {
+		if restPath == "" || !strings.HasPrefix(restPath, "/") {
+			return "/" + restPath
+		}
+		return restPath
+	}
+	cleanBase := strings.TrimRight(basePath, "/")
+	if restPath == "" || restPath == "/" {
+		if strings.HasSuffix(basePath, "/") {
+			return cleanBase + "/"
+		}
+		return cleanBase
+	}
+	return cleanBase + "/" + strings.TrimLeft(restPath, "/")
+}
+
+// Matches reports whether `rawPath` should be handled by this proxy pool.
+func (p *UpstreamPool) Matches(rawPath string) bool {
+	if strings.HasPrefix(rawPath, p.Prefix) {
+		return true
+	}
+	if p.StripPrefix {
+		bare := strings.TrimSuffix(p.Prefix, "/")
+		if bare != "" && rawPath == bare {
+			return true
+		}
+	}
+	return false
+}
+
+func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, stripPrefix bool) (*UpstreamPool, error) {
 	if !strings.HasPrefix(prefix, "/") {
 		return nil, fmt.Errorf("proxy prefix %q must start with '/'", prefix)
 	}
@@ -70,6 +123,7 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 	tr := newPooledUpstreamTransport()
 	pool := &UpstreamPool{
 		Prefix:         prefix,
+		StripPrefix:    stripPrefix,
 		Strategy:       strategy,
 		HealthPath:     strings.TrimSpace(healthPath),
 		HealthInterval: healthInterval,
@@ -89,13 +143,14 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			tr.CloseIdleConnections()
 			return nil, fmt.Errorf("invalid proxy upstream %q", raw)
 		}
+		targetURL := u
 		node := &upstreamNode{
-			target: u,
-			label:  u.String(),
+			target: targetURL,
+			label:  targetURL.String(),
 		}
 		node.alive.Store(true)
 
-		rp := httputil.NewSingleHostReverseProxy(u)
+		rp := httputil.NewSingleHostReverseProxy(targetURL)
 		rp.Transport = tr
 		rp.FlushInterval = -1 // Immediate chunk flushing for SSE (text/event-stream) & streaming APIs
 		origDirector := rp.Director
@@ -104,7 +159,21 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			incomingTLS := req.TLS != nil
 			priorFwdHost := strings.TrimSpace(req.Header.Get("X-Forwarded-Host"))
 			priorFwdProto := strings.TrimSpace(req.Header.Get("X-Forwarded-Proto"))
+			origReqPath := req.URL.Path
+
 			origDirector(req)
+
+			// Align outbound Host header with the upstream target host so Cloudflare,
+			// AWS API Gateway, Vercel, and multi-tenant TLS SNI upstreams never reject
+			// requests with 403/421, while preserving the client Host in X-Forwarded-Host.
+			req.Host = targetURL.Host
+
+			if stripPrefix {
+				stripped := stripMatchedPrefix(origReqPath, prefix)
+				req.URL.Path = joinUpstreamBaseAndRest(targetURL.Path, stripped)
+				req.URL.RawPath = ""
+			}
+
 			if trustProxy && priorFwdHost != "" {
 				req.Header.Set("X-Forwarded-Host", priorFwdHost)
 			} else if incomingHost != "" {
@@ -274,20 +343,28 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "service unavailable: all upstream backends failed", http.StatusServiceUnavailable)
 }
 
-func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy bool) ([]*UpstreamPool, error) {
+func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, defaultStrip bool) ([]*UpstreamPool, error) {
 	var pools []*UpstreamPool
 	for _, spec := range specs {
 		spec = strings.TrimSpace(spec)
 		if spec == "" {
 			continue
 		}
+		ruleStrip := defaultStrip
+		if strings.HasPrefix(spec, "strip:") {
+			ruleStrip = true
+			spec = strings.TrimSpace(strings.TrimPrefix(spec, "strip:"))
+		}
 		eq := strings.Index(spec, "=")
 		if eq <= 0 {
-			return nil, fmt.Errorf("invalid -proxy rule %q (expected /prefix/=http://host1:port[,http://host2:port])", spec)
+			for _, existing := range pools {
+				existing.Close()
+			}
+			return nil, fmt.Errorf("invalid -proxy rule %q (expected [strip:]/prefix/=http://host1:port[,http://host2:port])", spec)
 		}
 		prefix := strings.TrimSpace(spec[:eq])
 		targets := strings.Split(spec[eq+1:], ",")
-		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders, trustProxy)
+		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders, trustProxy, ruleStrip)
 		if err != nil {
 			for _, existing := range pools {
 				existing.Close()

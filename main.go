@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.2.0"
+	version           = "1.3.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -109,6 +109,7 @@ type Config struct {
 	LogFormat         string
 	ImmutablePrefixes []string
 	ProxyRules        []string
+	ProxyStrip        bool
 	LBStrategy        string
 	LBHealthPath      string
 	LBHealthInterval  time.Duration
@@ -119,13 +120,17 @@ type Config struct {
 	EnvPrefix         string
 	EnvGlobal         string
 	Environ           []string
-	DebugHeaders      bool // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
+	DebugHeaders      bool          // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
+	Watch             bool          // Opt-in live browser auto-reload via SSE (/__zerven_reload)
+	WatchInterval     time.Duration // Optional poll interval override for tests (defaults to 350ms)
+	HTTPS             bool          // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
 }
 
 type ServerRuntime struct {
 	Handler http.Handler
 	limiter *RateLimiter
 	pools   []*UpstreamPool
+	watcher *FileWatcher
 }
 
 func (sr *ServerRuntime) Close() {
@@ -133,6 +138,7 @@ func (sr *ServerRuntime) Close() {
 		return
 	}
 	sr.limiter.Close()
+	sr.watcher.Close()
 	for _, p := range sr.pools {
 		p.Close()
 	}
@@ -457,7 +463,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		return nil, err
 	}
 
-	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy)
+	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy, cfg.ProxyStrip)
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +472,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 
 	var envJSAsset *InMemoryAsset
 	var envIndexAsset *InMemoryAsset
+	var inlineEnvScriptTag string
 	if strings.TrimSpace(cfg.EnvPrefix) != "" {
 		envSource := cfg.Environ
 		if envSource == nil {
@@ -484,6 +491,36 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 				p.Close()
 			}
 			return nil, envErr
+		}
+		if envJSAsset != nil {
+			inlineEnvScriptTag = "<script>" + strings.TrimSpace(string(envJSAsset.Raw)) + "</script>"
+		}
+	}
+
+	var watcher *FileWatcher
+	if cfg.Watch {
+		watcher = NewFileWatcher(rootReal, cfg.WatchInterval)
+	}
+
+	serveWatchHTML := func(w http.ResponseWriter, r *http.Request, filePath string) {
+		rawBytes, readErr := os.ReadFile(filePath)
+		if readErr != nil {
+			writeNotFound(w, r, cfg.EnableCORS)
+			return
+		}
+		if inlineEnvScriptTag != "" {
+			rawBytes = injectHTMLSnippet(rawBytes, inlineEnvScriptTag)
+		}
+		rawBytes = injectHTMLSnippet(rawBytes, liveReloadScriptTag)
+		hdr := w.Header()
+		setSecurityHeaders(hdr, r, cfg.EnableCORS)
+		hdr.Set("Content-Type", "text/html; charset=utf-8")
+		hdr.Set("Cache-Control", "no-store")
+		hdr.Set("Content-Length", strconv.Itoa(len(rawBytes)))
+		setNote(w, "watch-html")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(rawBytes)
 		}
 	}
 
@@ -529,7 +566,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 
 		// 3. Multi-backend load-balanced reverse proxy pools
 		for _, pool := range pools {
-			if strings.HasPrefix(rawPath, pool.Prefix) {
+			if pool.Matches(rawPath) {
 				pool.ServeHTTP(w, r)
 				return
 			}
@@ -562,12 +599,17 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 			return
 		}
 
+		if cleanPath == liveReloadEndpoint && watcher != nil {
+			watcher.ServeSSE(w, r, cfg.EnableCORS)
+			return
+		}
+
 		if cleanPath == "/__env.js" && envJSAsset != nil {
 			envJSAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
 			return
 		}
 
-		if (cleanPath == "/" || cleanPath == "/index.html") && envIndexAsset != nil {
+		if (cleanPath == "/" || cleanPath == "/index.html") && envIndexAsset != nil && !cfg.Watch {
 			envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
 			return
 		}
@@ -588,8 +630,12 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 
 		if resolvedPath, fi, ok := resolveWithinRoot(rootAbs, rootReal, cleanPath); ok {
 			if fi.Mode().IsRegular() {
-				cc := "public, max-age=3600"
 				lower := strings.ToLower(cleanPath)
+				if cfg.Watch && (strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")) {
+					serveWatchHTML(w, r, resolvedPath)
+					return
+				}
+				cc := "public, max-age=3600"
 				if strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, "/version.json") {
 					cc = "no-cache"
 				}
@@ -612,6 +658,10 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 				}
 				indexRel := path.Join(cleanPath, "index.html")
 				if fp, idxFi, hasIdx := isRegularFileWithinRoot(rootAbs, rootReal, indexRel); hasIdx {
+					if cfg.Watch {
+						serveWatchHTML(w, r, fp)
+						return
+					}
 					serveStaticFile(w, r, fp, idxFi, "no-cache", cfg)
 					return
 				}
@@ -623,6 +673,13 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		}
 
 		if cfg.SPAMode {
+			if cfg.Watch {
+				if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
+					setNote(w, "spa-fallback")
+					serveWatchHTML(w, r, fp)
+					return
+				}
+			}
 			if envIndexAsset != nil {
 				setNote(w, "spa-fallback")
 				envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
@@ -682,6 +739,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		Handler: handler,
 		limiter: limiter,
 		pools:   pools,
+		watcher: watcher,
 	}, nil
 }
 
@@ -787,7 +845,8 @@ func main() {
 	logFormatFlag := flag.String("log-format", "text", "Access log format: text or json")
 	immutableFlag := flag.String("immutable", "/assets/", "Comma-separated URL prefixes for 1-year immutable caching")
 
-	flag.Var(&proxyFlags, "proxy", "Reverse proxy / LB pool rule (repeatable): /api/=http://host1:8001,http://host2:8002")
+	flag.Var(&proxyFlags, "proxy", "Reverse proxy / LB pool rule (repeatable): [strip:]/api/=http://host1:8001,http://host2:8002")
+	proxyStripFlag := flag.Bool("proxy-strip", false, "Strip matched -proxy path prefix before forwarding upstream (e.g. /api/users -> /users)")
 	lbStrategyFlag := flag.String("lb-strategy", "round-robin", "Load-balancing strategy: round-robin or least-conn")
 	lbHealthPathFlag := flag.String("lb-health-path", "/healthz", "Active health check path for multi-backend pools (empty to disable)")
 	lbHealthIntervalFlag := flag.Duration("lb-health-interval", 5*time.Second, "Active health check interval for multi-backend pools")
@@ -801,6 +860,8 @@ func main() {
 	envPrefixFlag := flag.String("env-prefix", "", "Comma-separated env var prefixes to inject in-memory into index.html & /__env.js (e.g. PUBLIC_)")
 	envGlobalFlag := flag.String("env-global", "__ENV__", "Window global variable name for runtime env injection (window.<name>)")
 	debugHeadersFlag := flag.Bool("debug-headers", false, "Emit diagnostic X-Upstream-Backend header on reverse-proxied responses (off by default)")
+	watchFlag := flag.Bool("watch", false, "Live-reload connected browser tabs via SSE when files under root change (local dev)")
+	httpsFlag := flag.Bool("https", false, "Serve HTTPS + HTTP/2 using an ephemeral in-memory ECDSA P-256 self-signed cert (local/LAN dev)")
 
 	precompressFlag := flag.String("precompress", "", "Pre-compress eligible text assets (>= 1 KB) in directory and exit")
 	probeFlag := flag.String("probe", "", "Run HTTP healthcheck probe against URL (e.g. http://127.0.0.1:8080/healthz) and exit 0/1")
@@ -892,6 +953,7 @@ func main() {
 		LogFormat:         *logFormatFlag,
 		ImmutablePrefixes: immPrefixes,
 		ProxyRules:        proxyFlags,
+		ProxyStrip:        *proxyStripFlag,
 		LBStrategy:        *lbStrategyFlag,
 		LBHealthPath:      *lbHealthPathFlag,
 		LBHealthInterval:  *lbHealthIntervalFlag,
@@ -902,6 +964,8 @@ func main() {
 		EnvPrefix:         *envPrefixFlag,
 		EnvGlobal:         *envGlobalFlag,
 		DebugHeaders:      *debugHeadersFlag,
+		Watch:             *watchFlag,
+		HTTPS:             *httpsFlag,
 	}
 
 	if *configFlag != "" {
@@ -927,9 +991,19 @@ func main() {
 	}
 
 	scheme := "http"
-	if *tlsCertFlag != "" && *tlsKeyFlag != "" {
+	useCertFiles := *tlsCertFlag != "" && *tlsKeyFlag != ""
+	var ephemeralInfo *EphemeralCertInfo
+	if useCertFiles {
 		scheme = "https"
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else if cfg.HTTPS {
+		tlsCfg, certInfo, tlsErr := GenerateEphemeralTLSConfig()
+		if tlsErr != nil {
+			log.Fatalf("ephemeral https setup failed: %v", tlsErr)
+		}
+		scheme = "https"
+		srv.TLSConfig = tlsCfg
+		ephemeralInfo = &certInfo
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -942,11 +1016,24 @@ func main() {
 	absRoot, _ := filepath.Abs(cfg.RootDir)
 
 	go func() {
-		log.Printf("zerven v%s serving %s on %s://%s (spa=%v rate=%.1f/s rewrites=%d pools=%d env=%q)",
-			version, absRoot, scheme, displayAddr, cfg.SPAMode, cfg.RatePerSec, len(cfg.RewriteSpecs), len(cfg.ProxyRules), cfg.EnvPrefix)
+		log.Printf("zerven v%s serving %s on %s://%s (spa=%v watch=%v rate=%.1f/s rewrites=%d pools=%d env=%q)",
+			version, absRoot, scheme, displayAddr, cfg.SPAMode, cfg.Watch, cfg.RatePerSec, len(cfg.RewriteSpecs), len(cfg.ProxyRules), cfg.EnvPrefix)
+		if ephemeralInfo != nil {
+			portPart := ""
+			if idx := strings.LastIndex(listenAddr, ":"); idx >= 0 {
+				portPart = listenAddr[idx:]
+			}
+			var lanURLs []string
+			for _, ip := range ephemeralInfo.LANIPs {
+				lanURLs = append(lanURLs, "https://"+ip+portPart)
+			}
+			log.Printf("ephemeral ECDSA P-256 cert in RAM (sha256=%s... lan=%v)", ephemeralInfo.FingerprintSHA256, lanURLs)
+		}
 		var serveErr error
-		if scheme == "https" {
+		if useCertFiles {
 			serveErr = srv.ListenAndServeTLS(*tlsCertFlag, *tlsKeyFlag)
+		} else if cfg.HTTPS {
+			serveErr = srv.ListenAndServeTLS("", "")
 		} else {
 			serveErr = srv.ListenAndServe()
 		}
