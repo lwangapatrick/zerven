@@ -24,7 +24,8 @@
 | **RAM-only runtime `PUBLIC_*` `ENV` injection (`readOnlyRootFilesystem: true`)** | Needs `/bin/sh` + writable `envsubst` | Not built-in | **Built-in (`-env-prefix PUBLIC_` + `/__env.js`)** |
 | **Pre-compressed `.br` + `.zst` + `.gz` build & zero-CPU serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
-| **Per-IP rate-limiting & multi-backend `/api/` failover pools (WebSocket & SSE ready)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`)** |
+| **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE & `X-Forwarded-Proto`)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`)** |
+| **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
 
 ---
 
@@ -34,7 +35,8 @@
 # Option A: Pre-built static binary from GitHub Releases (no Go required — macOS/Linux)
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-curl -fsSL "https://github.com/lwangapatrick/zerven/releases/latest/download/zerven_1.0.1_${OS}_${ARCH}.tar.gz" | tar -xz zerven
+VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/lwangapatrick/zerven/releases/latest | sed 's#.*/v##')
+curl -fsSL "https://github.com/lwangapatrick/zerven/releases/download/v${VER}/zerven_${VER}_${OS}_${ARCH}.tar.gz" | tar -xz zerven
 sudo mv zerven /usr/local/bin/zerven
 
 # Option B: Via Go toolchain
@@ -86,6 +88,15 @@ The timestamp is the UTC request start time and the duration is in microseconds.
 
 The default is `-log-format text`. Use `-quiet` to disable access logs in either format.
 Startup messages keep their usual text format.
+
+### Reverse proxy, WebSockets & SSE streaming
+
+`-proxy /prefix/=http://host1:port[,http://host2:port]` turns `zerven` into a single-binary static frontend + backend API gateway with zero external config files:
+
+- **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
+- **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) and clears static-server socket write deadlines on proxied streams so long-lived connections never drop at 60s.
+- **Spoofing-Safe `X-Forwarded-Proto` & `X-Forwarded-Host`:** Derives `X-Forwarded-Proto` (`http` / `https`) and `X-Forwarded-Host` directly from the live client connection by default so untrusted clients cannot spoof `X-Forwarded-Proto: https`. Pass `-trust-proxy` when running behind a trusted L7 load balancer or Kubernetes Ingress to preserve upstream forwarded headers.
+- **Active Health Checks & Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover on idempotent requests, and background `-lb-health-path /healthz` probes.
 
 ---
 
