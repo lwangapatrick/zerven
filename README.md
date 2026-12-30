@@ -24,7 +24,8 @@
 | **RAM-only runtime `PUBLIC_*` `ENV` injection (`readOnlyRootFilesystem: true`)** | Needs `/bin/sh` + writable `envsubst` | Not built-in | **Built-in (`-env-prefix PUBLIC_` + `/__env.js`)** |
 | **Pre-compressed `.br` + `.zst` + `.gz` build & zero-CPU serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
-| **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE & `X-Forwarded-Proto`)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`)** |
+| **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE, prefix strip & `Host` SNI)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`, `-proxy-strip`)** |
+| **Zero-dependency live browser auto-reload & instant RAM-only local HTTPS** | Needs external tools + OpenSSL | Local CA disk writes | **Built-in (`-watch`, `-https`)** |
 | **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
 
 ---
@@ -81,6 +82,9 @@ zerven -probe http://127.0.0.1:3000/healthz
 
 # 6. Auto-detect Vite / Next.js / Astro / CRA / Angular & generate a 0-CVE FROM scratch Dockerfile + zerven.json
 zerven init
+
+# 7. Local & LAN developer superpowers: live browser auto-reload (-watch) + instant RAM HTTPS (-https) + staging API proxy
+zerven ./dist -spa -watch -https -port 3000 -proxy 'strip:/api/=https://api.staging.example.com'
 ```
 
 ### JSON configuration
@@ -128,8 +132,14 @@ Startup messages keep their usual text format.
 
 - **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
 - **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) and clears static-server socket write deadlines on proxied streams so long-lived connections never drop at 60s.
-- **Spoofing-Safe `X-Forwarded-Proto` & `X-Forwarded-Host`:** Derives `X-Forwarded-Proto` (`http` / `https`) and `X-Forwarded-Host` directly from the live client connection by default so untrusted clients cannot spoof `X-Forwarded-Proto: https`. Pass `-trust-proxy` when running behind a trusted L7 load balancer or Kubernetes Ingress to preserve upstream forwarded headers.
+- **Spoofing-Safe `X-Forwarded-Proto`, `X-Forwarded-Host` & Upstream `Host`/SNI Alignment:** Automatically aligns the outbound `Host` header with the upstream target host (so Cloudflare, AWS API Gateway, Vercel, and multi-tenant HTTPS upstreams never reject requests with `403`/`421`) while preserving the client host in `X-Forwarded-Host` and deriving `X-Forwarded-Proto` (`http` / `https`) from the live connection (`-trust-proxy` preserves outer L7 ingress headers).
+- **Optional Path-Prefix Stripping (`-proxy-strip` or `strip:`):** Pass `-proxy-strip` globally (or prefix an individual rule with `strip:/api/=https://api.example.com`) to rewrite `/api/users?page=2` → `/users?page=2` upstream (Nginx trailing-slash `proxy_pass` behavior).
 - **Active Health Checks & Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover on idempotent requests, and background `-lb-health-path /healthz` probes.
+
+### Live browser reload (`-watch`) & instant in-memory HTTPS (`-https`)
+
+- **`zerven ./docs -watch`** watches the served directory using pure-stdlib file `mtime`/size fingerprinting and injects a tiny RAM-only Server-Sent Events (`/__zerven_reload`) listener into HTML responses (zero disk writes, zero `fsnotify` dependencies), refreshing open browser tabs automatically on save.
+- **`zerven ./dist -spa -https`** generates an ephemeral **ECDSA P-256** self-signed X.509 certificate in RAM at boot covering `localhost`, `127.0.0.1`, `::1`, and active LAN Wi-Fi IPs—unlocking HTTP/2, WebAuthn/Passkeys, `navigator.clipboard`, Service Workers, and mobile-device testing without `openssl` or temp PEM files.
 
 ---
 

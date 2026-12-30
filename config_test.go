@@ -15,6 +15,7 @@ func TestConfigFile(t *testing.T) {
 	path := filepath.Join(dir, "site.json")
 	if err := os.WriteFile(path, []byte(`{
 		"root":"site", "gzip":false, "spa":true, "rate":42,
+		"proxy-strip":true, "watch":true, "https":true,
 		"proxy":["/app/=http://localhost:3000", "/img/=http://localhost:3001"],
 		"rewrite":["^/old$=/new", "^/blog$=/news"], "lb-health-interval":"7s"
 	}`), 0600); err != nil {
@@ -25,7 +26,7 @@ func TestConfigFile(t *testing.T) {
 		args []string
 	}{
 		{"defaults", []string{"-config", path}},
-		{"overrides", []string{"dist", "-spa=false", "--config", path, "-rate", "0", "-rewrite", "one", "-rewrite", "two"}},
+		{"overrides", []string{"dist", "-spa=false", "-watch=false", "--config", path, "-rate", "0", "-rewrite", "one", "-rewrite", "two"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var cfg Config
@@ -33,6 +34,7 @@ func TestConfigFile(t *testing.T) {
 			fs := flag.NewFlagSet("test", flag.ContinueOnError)
 			config := fs.String("config", "", "")
 			fs.BoolVar(&cfg.SPAMode, "spa", false, "")
+			fs.BoolVar(&cfg.Watch, "watch", false, "")
 			fs.Float64Var(&cfg.RatePerSec, "rate", 0, "")
 			fs.Var(&rewrites, "rewrite", "")
 			if err := fs.Parse(reorderArgsForStdlibFlag(tc.args)); err != nil {
@@ -47,6 +49,9 @@ func TestConfigFile(t *testing.T) {
 			want := Config{
 				RootDir:          "site",
 				SPAMode:          true,
+				ProxyStrip:       true,
+				Watch:            true,
+				HTTPS:            true,
 				RatePerSec:       42,
 				LogFormat:        "text",
 				LBHealthInterval: 7 * time.Second,
@@ -56,6 +61,7 @@ func TestConfigFile(t *testing.T) {
 			if tc.name == "overrides" {
 				want.RootDir = "dist"
 				want.SPAMode = false
+				want.Watch = false
 				want.RatePerSec = 0
 				want.RewriteSpecs = []string{"one", "two"}
 			}

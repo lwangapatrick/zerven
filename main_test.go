@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"log"
@@ -565,6 +567,207 @@ func TestReverseProxyWebSocketUpgradeSSEStreamingAndForwardedProto(t *testing.T)
 	_ = json.Unmarshal(recTrusted.Body.Bytes(), &echoedTrusted)
 	if echoedTrusted["proto"] != "https" || echoedTrusted["host"] != "app.example.com" {
 		t.Fatalf("TrustProxy=true did not preserve outer forwarded headers: %v", echoedTrusted)
+	}
+}
+
+func TestProxyHostAlignmentAndPrefixStripping(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "index.html", "<h1>SPA</h1>")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"host":     r.Host,
+			"fwd_host": r.Header.Get("X-Forwarded-Host"),
+			"path":     r.URL.Path,
+			"query":    r.URL.RawQuery,
+		})
+	}))
+	defer upstream.Close()
+
+	rt, err := NewServerRuntime(Config{
+		RootDir: root,
+		Quiet:   true,
+		ProxyRules: []string{
+			"strip:/api/=" + upstream.URL + "/v2",
+			"/keep/=" + upstream.URL,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	upstreamHost := strings.TrimPrefix(upstream.URL, "http://")
+
+	// 1. `strip:/api/=` strips `/api`, joins onto `/v2`, preserves query string, and aligns req.Host while keeping X-Forwarded-Host.
+	reqStrip := httptest.NewRequest(http.MethodGet, "http://localhost:3000/api/users/42?active=true", nil)
+	recStrip := httptest.NewRecorder()
+	rt.Handler.ServeHTTP(recStrip, reqStrip)
+	if recStrip.Code != http.StatusOK {
+		t.Fatalf("strip proxy status = %d, want 200", recStrip.Code)
+	}
+	var gotStrip map[string]string
+	_ = json.Unmarshal(recStrip.Body.Bytes(), &gotStrip)
+	if gotStrip["host"] != upstreamHost || gotStrip["fwd_host"] != "localhost:3000" || gotStrip["path"] != "/v2/users/42" || gotStrip["query"] != "active=true" {
+		t.Fatalf("unexpected strip proxy result: %+v (want upstreamHost=%s)", gotStrip, upstreamHost)
+	}
+
+	// Bare `/api` without trailing slash also matches when stripping is enabled.
+	recBare := httptest.NewRecorder()
+	rt.Handler.ServeHTTP(recBare, httptest.NewRequest(http.MethodGet, "http://localhost:3000/api?ping=1", nil))
+	var gotBare map[string]string
+	_ = json.Unmarshal(recBare.Body.Bytes(), &gotBare)
+	if gotBare["path"] != "/v2" || gotBare["query"] != "ping=1" {
+		t.Fatalf("unexpected bare /api strip result: %+v", gotBare)
+	}
+
+	// 2. Non-stripped `/keep/=` preserves `/keep/items` as default backward-compatible behavior.
+	recKeep := httptest.NewRecorder()
+	rt.Handler.ServeHTTP(recKeep, httptest.NewRequest(http.MethodGet, "http://localhost:3000/keep/items", nil))
+	var gotKeep map[string]string
+	_ = json.Unmarshal(recKeep.Body.Bytes(), &gotKeep)
+	if gotKeep["path"] != "/keep/items" || gotKeep["host"] != upstreamHost {
+		t.Fatalf("unexpected non-stripped proxy result: %+v", gotKeep)
+	}
+}
+
+func TestLiveWatchSSEReloadAndDynamicHTMLInjection(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "index.html", "<!doctype html><html><head><title>v1</title></head><body>Hello v1</body></html>")
+
+	rt, err := NewServerRuntime(Config{
+		RootDir:       root,
+		SPAMode:       true,
+		Quiet:         true,
+		Watch:         true,
+		WatchInterval: 25 * time.Millisecond,
+		EnvPrefix:     "PUBLIC_",
+		Environ:       []string{"PUBLIC_MODE=watch-dev"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	srv := httptest.NewServer(rt.Handler)
+	defer srv.Close()
+
+	// 1. Initial HTML has both PUBLIC_MODE and /__zerven_reload script injected in RAM, while disk file stays untouched.
+	resp1, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	s1 := string(body1)
+	if !strings.Contains(s1, "Hello v1") || !strings.Contains(s1, "PUBLIC_MODE") || !strings.Contains(s1, liveReloadEndpoint) {
+		t.Fatalf("initial watch HTML missing expected content or injected scripts: %q", s1)
+	}
+
+	// 2. Connect SSE client to /__zerven_reload, edit index.html on disk, and verify live reload event arrives.
+	sseResp, err := http.Get(srv.URL + liveReloadEndpoint)
+	if err != nil {
+		t.Fatalf("GET %s: %v", liveReloadEndpoint, err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	reader := bufio.NewReader(sseResp.Body)
+	banner, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(banner, ": connected") {
+		t.Fatalf("expected SSE ': connected' banner, got %q (err=%v)", banner, err)
+	}
+
+	// Modify index.html on disk (changing size & content guarantees snapshot change even on coarse filesystems).
+	time.Sleep(40 * time.Millisecond)
+	writeTestFile(t, root, "index.html", "<!doctype html><html><head><title>v2</title></head><body>Hello v2 updated live</body></html>")
+
+	reloadCh := make(chan string, 1)
+	go func() {
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				return
+			}
+			if strings.HasPrefix(line, "data: reload-") {
+				reloadCh <- strings.TrimSpace(line)
+				return
+			}
+		}
+	}()
+
+	select {
+	case evt := <-reloadCh:
+		if !strings.HasPrefix(evt, "data: reload-") {
+			t.Fatalf("unexpected SSE event %q", evt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE reload event after editing index.html")
+	}
+
+	// 3. Subsequent GET / immediately reflects updated disk HTML ("Hello v2 updated live") with RAM scripts preserved.
+	resp2, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	s2 := string(body2)
+	if !strings.Contains(s2, "Hello v2 updated live") || !strings.Contains(s2, "PUBLIC_MODE") || !strings.Contains(s2, liveReloadEndpoint) {
+		t.Fatalf("reloaded watch HTML did not reflect disk edit: %q", s2)
+	}
+}
+
+func TestEphemeralInMemoryTLSGeneration(t *testing.T) {
+	tlsCfg, info, err := GenerateEphemeralTLSConfig()
+	if err != nil {
+		t.Fatalf("GenerateEphemeralTLSConfig: %v", err)
+	}
+	if info.FingerprintSHA256 == "" || len(tlsCfg.Certificates) != 1 {
+		t.Fatalf("invalid ephemeral cert info: %+v", info)
+	}
+
+	root := t.TempDir()
+	writeTestFile(t, root, "index.html", "<h1>HTTPS in RAM</h1>")
+	rt, err := NewServerRuntime(Config{RootDir: root, Quiet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn := tls.NewListener(rawLn, tlsCfg)
+	srv := &http.Server{Handler: rt.Handler}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer func() { _ = srv.Close() }()
+
+	// Trust ONLY our ephemeral in-memory X.509 certificate so Go verifies hostname/IP SANs strictly!
+	leafCert, err := x509.ParseCertificate(tlsCfg.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leafCert)
+
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool},
+		},
+	}
+
+	resp, err := client.Get("https://" + rawLn.Addr().String() + "/")
+	if err != nil {
+		t.Fatalf("HTTPS GET over ephemeral in-memory cert failed SAN verification: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "HTTPS in RAM") {
+		t.Fatalf("HTTPS GET = %d body=%q", resp.StatusCode, string(body))
+	}
+	if resp.Header.Get("Strict-Transport-Security") == "" {
+		t.Fatal("expected Strict-Transport-Security HSTS header on HTTPS response")
 	}
 }
 
