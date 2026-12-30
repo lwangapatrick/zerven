@@ -117,8 +117,7 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
 
       - name: Generate Cryptographic SLSA Build Provenance Attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
