@@ -26,6 +26,8 @@
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
 | **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE, prefix strip & `Host` SNI)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`, `-proxy-strip`)** |
 | **Zero-dependency live browser auto-reload & instant RAM-only local HTTPS** | Needs external tools + OpenSSL | Local CA disk writes | **Built-in (`-watch`, `-https`)** |
+| **Declarative JSON config with CLI override precedence** | Custom `nginx.conf` DSL | `Caddyfile` / JSON | **Built-in (`-config zerven.json`)** |
+| **1-command 0-CVE `FROM scratch` project scaffolder (Vite / Next / Astro / CRA / Angular)** | No | No | **Built-in (`zerven init`)** |
 | **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
 
 ---
@@ -107,11 +109,14 @@ working directory. An explicit flag wins regardless of argument order. Passing
 `-rewrite` or `-proxy` replaces that entire list with the rules from the command line.
 
 Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
-`log-format`, `immutable`, `proxy`, `lb-strategy`, `lb-health-path`, `lb-health-interval`,
-`rewrite`, `rate`, `burst`, `trust-proxy`, `env-prefix`, `env-global` and `debug-headers`.
+`log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
+`lb-health-interval`, `rewrite`, `rate`, `burst`, `trust-proxy`, `env-prefix`,
+`env-global`, `debug-headers`, `watch`, and `https`.
 Use string arrays for `immutable`, `proxy` and `rewrite`, and a duration string for
 `lb-health-interval`. Unknown fields and extra JSON documents stop startup.
-Listener and TLS options remain command-line flags.
+Listener bind address/port (`-port`, `-addr`), custom PEM certificate paths
+(`-tls-cert`, `-tls-key`), and one-shot commands (`init`, `-precompress`, `-probe`)
+remain command-line flags.
 
 ### Access logs
 
@@ -145,7 +150,7 @@ Startup messages keep their usual text format.
 
 ## 3. Production `FROM scratch` Docker Template for Any SPA
 
-Copy [examples/Dockerfile.spa](examples/Dockerfile.spa) into any React, Vite, Vue, Svelte, or Astro project:
+Run **`zerven init`** inside any Vite, Next.js static export, Astro, Create React App, Angular, or static HTML project to auto-generate a tailored `Dockerfile`, `.dockerignore`, and `zerven.json` in one command—or copy [examples/Dockerfile.spa](examples/Dockerfile.spa) directly:
 
 ```dockerfile
 FROM ghcr.io/lwangapatrick/zerven:latest AS zerven-bin
