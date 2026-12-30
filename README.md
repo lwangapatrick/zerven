@@ -76,6 +76,32 @@ zerven ./dist -spa -port 3000 \
 zerven -probe http://127.0.0.1:3000/healthz
 ```
 
+### JSON configuration
+
+Keep repeated routes in a file outside the served directory, for example `zerven.json`:
+
+```json
+{
+  "root": "./dist",
+  "spa": true,
+  "rewrite": ["^/old$=/new:301", "^/docs$=/guide"],
+  "proxy": ["/api/=http://127.0.0.1:8001", "/images/=http://127.0.0.1:8002"],
+  "lb-health-interval": "10s"
+}
+```
+
+Run `zerven -config zerven.json` or override settings with
+`zerven ./preview -config zerven.json -spa=false`. Relative paths still use the
+working directory. An explicit flag wins regardless of argument order. Passing
+`-rewrite` or `-proxy` replaces that entire list with the rules from the command line.
+
+Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
+`log-format`, `immutable`, `proxy`, `lb-strategy`, `lb-health-path`, `lb-health-interval`,
+`rewrite`, `rate`, `burst`, `trust-proxy`, `env-prefix`, `env-global` and `debug-headers`.
+Use string arrays for `immutable`, `proxy` and `rewrite`, and a duration string for
+`lb-health-interval`. Unknown fields and extra JSON documents stop startup.
+Listener and TLS options remain command-line flags.
+
 ### Access logs
 
 `zerven ./dist -log-format json` writes one JSON object per request to stderr.

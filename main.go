@@ -725,6 +725,7 @@ FLAGS:
 
 func reorderArgsForStdlibFlag(args []string) []string {
 	valueFlags := map[string]bool{
+		"-config": true, "--config": true,
 		"-root": true, "--root": true,
 		"-port": true, "--port": true,
 		"-addr": true, "--addr": true,
@@ -770,6 +771,7 @@ func main() {
 	var proxyFlags multiFlag
 	var rewriteFlags multiFlag
 
+	configFlag := flag.String("config", "", "Read server settings from a JSON file (explicit flags take precedence)")
 	rootFlag := flag.String("root", ".", "Directory to serve (or pass as first positional argument)")
 	portFlag := flag.Int("port", 8080, "TCP port to listen on (ignored if -addr is set)")
 	addrFlag := flag.String("addr", "", "Explicit bind address, e.g. 127.0.0.1:8080 or :8080")
@@ -873,6 +875,12 @@ func main() {
 		DebugHeaders:      *debugHeadersFlag,
 	}
 
+	if *configFlag != "" {
+		if err := applyConfigFile(*configFlag, flag.CommandLine, &cfg); err != nil {
+			log.Fatalf("config %q: %v", *configFlag, err)
+		}
+	}
+
 	rt, err := NewServerRuntime(cfg)
 	if err != nil {
 		log.Fatalf("startup error: %v", err)
@@ -902,7 +910,7 @@ func main() {
 	if strings.HasPrefix(displayAddr, ":") {
 		displayAddr = "localhost" + displayAddr
 	}
-	absRoot, _ := filepath.Abs(rootDir)
+	absRoot, _ := filepath.Abs(cfg.RootDir)
 
 	go func() {
 		log.Printf("zerven v%s serving %s on %s://%s (spa=%v rate=%.1f/s rewrites=%d pools=%d env=%q)",
