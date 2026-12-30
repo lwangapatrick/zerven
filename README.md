@@ -32,17 +32,21 @@
 ## 1. Install
 
 ```bash
-# Option A: Pre-built static binary from GitHub Releases (no Go required — macOS/Linux)
+# Option A: Homebrew (macOS & Linux — zero Go required)
+brew install lwangapatrick/tap/zerven
+
+# Option B: Pre-built static binary from GitHub Releases (macOS/Linux)
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/lwangapatrick/zerven/releases/latest | sed 's#.*/v##')
 curl -fsSL "https://github.com/lwangapatrick/zerven/releases/download/v${VER}/zerven_${VER}_${OS}_${ARCH}.tar.gz" | tar -xz zerven
 sudo mv zerven /usr/local/bin/zerven
 
-# Option B: Via Go toolchain
+# Option C: Go toolchain or Nix Flake (zero vendorHash!)
 go install github.com/lwangapatrick/zerven@latest
+nix run github:lwangapatrick/zerven -- -version
 
-# Option C: From source (runs go vet + race-detector unit tests -> ~/.local/bin/zerven)
+# Option D: From source (runs go vet + race-detector unit tests -> ~/.local/bin/zerven)
 make install
 ```
 
@@ -74,6 +78,9 @@ zerven ./dist -spa -port 3000 \
 
 # 5. Self-contained container health probe (works inside FROM scratch without curl!)
 zerven -probe http://127.0.0.1:3000/healthz
+
+# 6. Auto-detect Vite / Next.js / Astro / CRA / Angular & generate a 0-CVE FROM scratch Dockerfile + zerven.json
+zerven init
 ```
 
 ### JSON configuration

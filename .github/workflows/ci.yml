@@ -2,7 +2,7 @@ name: CI & Zero-CVE Security Gate
 
 on:
   push:
-    branches: [main, test, staging]
+    branches: [main]
   pull_request:
 
 permissions:
