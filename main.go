@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.3.0"
+	version           = "1.3.1"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -216,6 +216,19 @@ func mimeForPath(filePath string) string {
 
 func isCompressibleExt(filePath string) bool {
 	return compressibleExts[strings.ToLower(filepath.Ext(filePath))]
+}
+
+// isNonHTMLStaticAssetPath reports whether cleanPath ends in a known static asset
+// extension (such as .ico, .js, .css, .map, .png, .svg, .woff2, .wasm, .json, .txt)
+// so `-spa` mode returns a strict 404 for missing root assets like `/favicon.ico`
+// or `/sw.js` while still allowing dot-containing client routes like `/users/john.doe`.
+func isNonHTMLStaticAssetPath(cleanPath string) bool {
+	ext := strings.ToLower(path.Ext(cleanPath))
+	if ext == "" || ext == ".html" || ext == ".htm" {
+		return false
+	}
+	_, known := builtinMIMETypes[ext]
+	return known
 }
 
 func setSecurityHeaders(h http.Header, r *http.Request, enableCORS bool) {
@@ -509,9 +522,9 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 			return
 		}
 		if inlineEnvScriptTag != "" {
-			rawBytes = injectHTMLSnippet(rawBytes, inlineEnvScriptTag)
+			rawBytes = injectHeadScript(rawBytes, inlineEnvScriptTag)
 		}
-		rawBytes = injectHTMLSnippet(rawBytes, liveReloadScriptTag)
+		rawBytes = injectReloadScript(rawBytes, liveReloadScriptTag)
 		hdr := w.Header()
 		setSecurityHeaders(hdr, r, cfg.EnableCORS)
 		hdr.Set("Content-Type", "text/html; charset=utf-8")
@@ -672,7 +685,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 			}
 		}
 
-		if cfg.SPAMode {
+		if cfg.SPAMode && !isNonHTMLStaticAssetPath(cleanPath) {
 			if cfg.Watch {
 				if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
 					setNote(w, "spa-fallback")
