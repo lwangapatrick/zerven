@@ -205,12 +205,30 @@ func TestStaticVsSPAModeAndDirListing(t *testing.T) {
 		}
 	}
 
-	// Dot-containing client routes (/users/john.doe) and .html virtual routes MUST still fall back to index.html!
-	for _, clientRoute := range []string{"/users/john.doe", "/releases/v1.3.1", "/legacy/about.html"} {
+	// Dot-containing client routes (/users/john.doe) and diff-style routes (/compare/v1.3.0..v1.3.2) MUST still fall back to index.html!
+	for _, clientRoute := range []string{"/users/john.doe", "/releases/v1.3.1", "/compare/v1.3.0..v1.3.2", "/legacy/about.html"} {
 		recRoute := httptest.NewRecorder()
 		spaH.ServeHTTP(recRoute, httptest.NewRequest(http.MethodGet, clientRoute, nil))
 		if recRoute.Code != http.StatusOK || !strings.Contains(recRoute.Body.String(), "<h1>Home</h1>") {
 			t.Fatalf("SPA client route %s returned %d, want 200 index.html", clientRoute, recRoute.Code)
+		}
+	}
+
+	// Scanner & pen-test path-traversal probes MUST be rejected with strict 400 Bad Request even in -spa mode!
+	for _, attackTarget := range []string{
+		"/../../../../etc/passwd",
+		"/assets/../../etc/passwd",
+		"/..",
+		"/%2e%2e/%2e%2e/etc/passwd",
+		"/..%2F..%2Fetc/passwd",
+		"/%252e%252e%252fetc/passwd",
+		`/..\index.html`,
+		"/..%5cindex.html",
+	} {
+		recAttack := httptest.NewRecorder()
+		spaH.ServeHTTP(recAttack, httptest.NewRequest(http.MethodGet, attackTarget, nil))
+		if recAttack.Code != http.StatusBadRequest {
+			t.Fatalf("traversal probe %q returned %d in SPA mode, want strict 400 Bad Request", attackTarget, recAttack.Code)
 		}
 	}
 
