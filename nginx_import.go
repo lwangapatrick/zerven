@@ -227,9 +227,10 @@ func parseNginxBlock(tokens []nginxToken, pos *int, topLevel bool, file string) 
 				for *pos < len(tokens) && depth > 0 {
 					tk := tokens[*pos]
 					*pos++
-					if tk.Kind == '{' {
+					switch tk.Kind {
+					case '{':
 						depth++
-					} else if tk.Kind == '}' {
+					case '}':
 						depth--
 					}
 				}
