@@ -64,7 +64,7 @@ func runTrustLocalCAWith(goos string, isRoot bool, run commandRunner) (TrustResu
 	case "windows":
 		out, cErr := run("certutil", "-user", "-addstore", "-f", "Root", ca.CertPath)
 		if cErr != nil {
-			return res, fmt.Errorf("Windows Root store trust failed (%v): %s", cErr, strings.TrimSpace(string(out)))
+			return res, fmt.Errorf("windows root store trust failed (%v): %s", cErr, strings.TrimSpace(string(out)))
 		}
 		res.StoreNotes = append(res.StoreNotes, "Windows Current-User Root Store (Chrome, Edge & PowerShell)")
 
