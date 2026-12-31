@@ -152,7 +152,7 @@ func GenerateSystemdUnit(opts ServiceOptions) string {
 			continue
 		}
 		seenCreds[cid] = true
-		credLines.WriteString(fmt.Sprintf("LoadCredential=%s:%s\n", cid, systemdQuoteArg(tf)))
+		_, _ = fmt.Fprintf(&credLines, "LoadCredential=%s:%s\n", cid, systemdQuoteArg(tf))
 	}
 	credBlock := ""
 	credHint := ""
