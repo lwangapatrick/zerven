@@ -30,6 +30,14 @@
 | **1-command 0-CVE `FROM scratch` project scaffolder (Vite / Next / Astro / CRA / Angular)** | No | No | **Built-in (`zerven init`)** |
 | **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
 
+### Positioning: When to Use `zerven` vs. Traefik / Envoy vs. Standalone NGINX
+
+`zerven` replaces **standalone NGINX**—not cluster-wide Kubernetes Ingress controllers:
+
+- **Inside Containers Behind Traefik, Envoy, Cloudflare, or AWS ALB (Ideal):** Use Traefik or Envoy Gateway at the Kubernetes cluster edge, and run `zerven` **inside your frontend/SPA pods** instead of `nginx:alpine` to eliminate OS/C-library CVE churn, `/bin/sh` entrypoints, and rotated-chunk white screens.
+- **On Linux VMs, Bare-Metal Servers & Local Dev Laptops (Ideal):** Drop in a single `3.4 MB` static binary (`zerven -config zerven.json`) to serve static frontends and reverse-proxy `/api/` backends (WebSockets, unbuffered SSE, RE2 rewrites, rate limiting) without 45 lines of `nginx.conf` boilerplate.
+- **Explicit Non-Goals:** `zerven` is intentionally **not** a dynamic Kubernetes CRD Ingress controller (use Traefik / Envoy Gateway) and **not** an outbound forward HTTP proxy (use Squid / Envoy). Keeping scope tight preserves `zerven`'s `0`-dependency, `100%` Go stdlib security guarantee.
+
 ---
 
 ## 1. Install
