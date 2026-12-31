@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.3.2"
+	version           = "1.4.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -834,6 +834,9 @@ EXAMPLES:
   # 6. Scaffold a 0-CVE FROM scratch Dockerfile + zerven.json in any frontend repo
   zerven init
 
+  # 7. Trust local Root CA once so 'zerven -https' opens with a green padlock & zero warnings
+  zerven trust
+
 FLAGS:
 `, version, runtime.GOOS, runtime.GOARCH)
 	flag.PrintDefaults()
@@ -916,20 +919,29 @@ func main() {
 	envGlobalFlag := flag.String("env-global", "__ENV__", "Window global variable name for runtime env injection (window.<name>)")
 	debugHeadersFlag := flag.Bool("debug-headers", false, "Emit diagnostic X-Upstream-Backend header on reverse-proxied responses (off by default)")
 	watchFlag := flag.Bool("watch", false, "Live-reload connected browser tabs via SSE when files under root change (local dev)")
-	httpsFlag := flag.Bool("https", false, "Serve HTTPS + HTTP/2 using an ephemeral in-memory ECDSA P-256 self-signed cert (local/LAN dev)")
+	httpsFlag := flag.Bool("https", false, "Serve HTTPS + HTTP/2 using an in-memory ECDSA P-256 cert signed by ~/.zerven CA (run 'zerven trust' once)")
 
 	precompressFlag := flag.String("precompress", "", "Pre-compress eligible text assets (>= 1 KB) in directory and exit")
 	probeFlag := flag.String("probe", "", "Run HTTP healthcheck probe against URL (e.g. http://127.0.0.1:8080/healthz) and exit 0/1")
 	initFlag := flag.String("init", "", "Scaffold a 0-CVE FROM scratch Dockerfile, .dockerignore & zerven.json in directory (or run: zerven init)")
 	forceFlag := flag.Bool("force", false, "Overwrite existing files when running zerven init / -init")
+	trustFlag := flag.Bool("trust", false, "Install local ~/.zerven Root CA into OS/browser trust store (or run: zerven trust)")
+	untrustFlag := flag.Bool("untrust", false, "Remove local ~/.zerven Root CA from OS/browser trust store and delete CA files (or run: zerven untrust)")
 	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2)")
 	tlsKeyFlag := flag.String("tls-key", "", "Path to TLS private key PEM")
 	versionFlag := flag.Bool("version", false, "Print version and Go toolchain info")
 
-	// Allow `zerven init [dir]`, bare `-init`, and bare `-probe` with sensible defaults.
+	// Allow `zerven init [dir]`, `zerven trust`, `zerven untrust`, bare `-init`, and bare `-probe`.
 	rawArgs := append([]string(nil), os.Args[1:]...)
-	if len(rawArgs) > 0 && rawArgs[0] == "init" {
-		rawArgs[0] = "-init"
+	if len(rawArgs) > 0 {
+		switch rawArgs[0] {
+		case "init":
+			rawArgs[0] = "-init"
+		case "trust":
+			rawArgs[0] = "-trust"
+		case "untrust":
+			rawArgs[0] = "-untrust"
+		}
 	}
 	for i, a := range rawArgs {
 		if (a == "-probe" || a == "--probe") && (i+1 == len(rawArgs) || strings.HasPrefix(rawArgs[i+1], "-")) {
@@ -943,6 +955,29 @@ func main() {
 
 	if *versionFlag {
 		fmt.Printf("zerven v%s (%s %s/%s, zero-deps stdlib)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return
+	}
+
+	if *trustFlag {
+		res, err := RunTrustLocalCA()
+		if err != nil {
+			log.Fatalf("trust failed: %v", err)
+		}
+		fmt.Printf("zerven trust: installed %q\n", res.CommonName)
+		fmt.Printf("  + CA certificate: %s\n", res.CACertPath)
+		for _, n := range res.StoreNotes {
+			fmt.Printf("  + trusted store:  %s\n", n)
+		}
+		fmt.Println("All future 'zerven ... -https' sessions will open with a trusted padlock and zero browser warnings.")
+		return
+	}
+
+	if *untrustFlag {
+		res, err := RunUntrustLocalCA()
+		if err != nil {
+			log.Fatalf("untrust failed: %v", err)
+		}
+		fmt.Printf("zerven untrust: removed %q (%s)\n", res.CommonName, res.CACertPath)
 		return
 	}
 
@@ -1082,7 +1117,12 @@ func main() {
 			for _, ip := range ephemeralInfo.LANIPs {
 				lanURLs = append(lanURLs, "https://"+ip+portPart)
 			}
-			log.Printf("ephemeral ECDSA P-256 cert in RAM (sha256=%s... lan=%v)", ephemeralInfo.FingerprintSHA256, lanURLs)
+			if ephemeralInfo.CAPersisted {
+				log.Printf("ephemeral ECDSA P-256 cert in RAM signed by %s (sha256=%s... lan=%v; run 'zerven trust' once for browser padlock)",
+					ephemeralInfo.CACertPath, ephemeralInfo.FingerprintSHA256, lanURLs)
+			} else {
+				log.Printf("ephemeral ECDSA P-256 cert in RAM (sha256=%s... lan=%v)", ephemeralInfo.FingerprintSHA256, lanURLs)
+			}
 		}
 		var serveErr error
 		if useCertFiles {

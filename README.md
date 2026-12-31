@@ -25,7 +25,7 @@
 | **Pre-compressed `.br` + `.zst` + `.gz` build & zero-CPU serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
 | **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE, prefix strip & `Host` SNI)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`, `-proxy-strip`)** |
-| **Zero-dependency live browser auto-reload & instant RAM-only local HTTPS** | Needs external tools + OpenSSL | Local CA disk writes | **Built-in (`-watch`, `-https`)** |
+| **Zero-dependency live browser auto-reload & 1-command trusted local HTTPS (`zerven trust`)** | Needs external tools + OpenSSL / `mkcert` | `45 MB` binary (`200+` deps) | **Built-in (`-watch`, `-https`, `zerven trust`)** |
 | **Declarative JSON config with CLI override precedence** | Custom `nginx.conf` DSL | `Caddyfile` / JSON | **Built-in (`-config zerven.json`)** |
 | **1-command 0-CVE `FROM scratch` project scaffolder (Vite / Next / Astro / CRA / Angular)** | No | No | **Built-in (`zerven init`)** |
 | **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
@@ -85,7 +85,8 @@ zerven -probe http://127.0.0.1:3000/healthz
 # 6. Auto-detect Vite / Next.js / Astro / CRA / Angular & generate a 0-CVE FROM scratch Dockerfile + zerven.json
 zerven init
 
-# 7. Local & LAN developer superpowers: live browser auto-reload (-watch) + instant RAM HTTPS (-https) + staging API proxy
+# 7. Local & LAN developer superpowers: 1-time trusted HTTPS padlock + live browser auto-reload (-watch) + staging API proxy
+zerven trust
 zerven ./dist -spa -watch -https -port 3000 -proxy 'strip:/api/=https://api.staging.example.com'
 ```
 
@@ -115,8 +116,8 @@ Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `qui
 Use string arrays for `immutable`, `proxy` and `rewrite`, and a duration string for
 `lb-health-interval`. Unknown fields and extra JSON documents stop startup.
 Listener bind address/port (`-port`, `-addr`), custom PEM certificate paths
-(`-tls-cert`, `-tls-key`), and one-shot commands (`init`, `-precompress`, `-probe`)
-remain command-line flags.
+(`-tls-cert`, `-tls-key`), and one-shot commands (`init`, `trust`, `untrust`,
+`-precompress`, `-probe`) remain command-line flags.
 
 ### Access logs
 
@@ -141,10 +142,10 @@ Startup messages keep their usual text format.
 - **Optional Path-Prefix Stripping (`-proxy-strip` or `strip:`):** Pass `-proxy-strip` globally (or prefix an individual rule with `strip:/api/=https://api.example.com`) to rewrite `/api/users?page=2` → `/users?page=2` upstream (Nginx trailing-slash `proxy_pass` behavior).
 - **Active Health Checks & Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover on idempotent requests, and background `-lb-health-path /healthz` probes.
 
-### Live browser reload (`-watch`) & instant in-memory HTTPS (`-https`)
+### Live browser reload (`-watch`) & zero-warning local HTTPS (`-https` + `zerven trust`)
 
 - **`zerven ./docs -watch`** watches the served directory using pure-stdlib file `mtime`/size fingerprinting and injects a tiny RAM-only Server-Sent Events (`/__zerven_reload`) listener into HTML responses (zero disk writes, zero `fsnotify` dependencies), refreshing open browser tabs automatically on save.
-- **`zerven ./dist -spa -https`** generates an ephemeral **ECDSA P-256** self-signed X.509 certificate in RAM at boot covering `localhost`, `127.0.0.1`, `::1`, and active LAN Wi-Fi IPs—unlocking HTTP/2, WebAuthn/Passkeys, `navigator.clipboard`, Service Workers, and mobile-device testing without `openssl` or temp PEM files.
+- **`zerven trust` + `zerven ./dist -spa -https`** creates a unique per-machine local Root CA (`~/.zerven/ca-cert.pem`, `0600` private key) and installs it into your OS/browser trust store once (`zerven untrust` removes it)—so every future `-https` session mints a fresh 30-day **ECDSA P-256** leaf certificate in RAM covering `localhost`, `*.localhost`, `127.0.0.1`, `::1`, and active LAN Wi-Fi IPs with a **trusted browser padlock and zero `mkcert`/`openssl` dependencies** (falling back automatically to 100% RAM-only inside read-only `FROM scratch` containers).
 
 ---
 

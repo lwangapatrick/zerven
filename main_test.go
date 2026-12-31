@@ -768,12 +768,14 @@ func TestLiveWatchSSEReloadAndDynamicHTMLInjection(t *testing.T) {
 }
 
 func TestEphemeralInMemoryTLSGeneration(t *testing.T) {
+	t.Setenv("ZERVEN_CA_DIR", t.TempDir())
+
 	tlsCfg, info, err := GenerateEphemeralTLSConfig()
 	if err != nil {
 		t.Fatalf("GenerateEphemeralTLSConfig: %v", err)
 	}
-	if info.FingerprintSHA256 == "" || len(tlsCfg.Certificates) != 1 {
-		t.Fatalf("invalid ephemeral cert info: %+v", info)
+	if info.FingerprintSHA256 == "" || !info.CAPersisted || len(tlsCfg.Certificates) != 1 || len(tlsCfg.Certificates[0].Certificate) != 2 {
+		t.Fatalf("invalid ephemeral cert chain info: %+v", info)
 	}
 
 	root := t.TempDir()
@@ -793,13 +795,13 @@ func TestEphemeralInMemoryTLSGeneration(t *testing.T) {
 	go func() { _ = srv.Serve(tlsLn) }()
 	defer func() { _ = srv.Close() }()
 
-	// Trust ONLY our ephemeral in-memory X.509 certificate so Go verifies hostname/IP SANs strictly!
-	leafCert, err := x509.ParseCertificate(tlsCfg.Certificates[0].Certificate[0])
+	// Trust ONLY the generated local Root CA (`Certificate[1]`) so Go verifies the full CA -> RAM leaf chain & SANs strictly!
+	caCert, err := x509.ParseCertificate(tlsCfg.Certificates[0].Certificate[1])
 	if err != nil {
-		t.Fatalf("ParseCertificate: %v", err)
+		t.Fatalf("ParseCertificate(CA): %v", err)
 	}
 	pool := x509.NewCertPool()
-	pool.AddCert(leafCert)
+	pool.AddCert(caCert)
 
 	client := &http.Client{
 		Timeout: 3 * time.Second,
