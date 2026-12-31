@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.3.1"
+	version           = "1.3.2"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -229,6 +229,46 @@ func isNonHTMLStaticAssetPath(cleanPath string) bool {
 	}
 	_, known := builtinMIMETypes[ext]
 	return known
+}
+
+func hasDotDotSegment(p string) bool {
+	for len(p) > 0 {
+		var seg string
+		if idx := strings.IndexByte(p, '/'); idx >= 0 {
+			seg = p[:idx]
+			p = p[idx+1:]
+		} else {
+			seg = p
+			p = ""
+		}
+		if seg == ".." ||
+			strings.EqualFold(seg, "%2e%2e") ||
+			strings.EqualFold(seg, ".%2e") ||
+			strings.EqualFold(seg, "%2e.") {
+			return true
+		}
+	}
+	return false
+}
+
+// isMalformedOrTraversalPath rejects null bytes, backslashes, and literal or
+// URL-encoded/double-encoded `..` path-traversal segments at the front door with
+// HTTP 400 Bad Request (preventing SPA 200-OK false positives on OWASP ZAP,
+// Nuclei, and Burp Suite scans while allowing legitimate `v1..v2` routes).
+func isMalformedOrTraversalPath(rawPath, rawEscaped string) bool {
+	if strings.ContainsRune(rawPath, '\x00') || strings.ContainsRune(rawPath, '\\') {
+		return true
+	}
+	if hasDotDotSegment(rawPath) {
+		return true
+	}
+	if strings.IndexByte(rawPath, '%') >= 0 && strings.Contains(strings.ToLower(rawPath), "%2e%2e") {
+		return true
+	}
+	if rawEscaped != "" && (hasDotDotSegment(rawEscaped) || strings.Contains(strings.ToLower(rawEscaped), "%5c") || strings.Contains(rawEscaped, "%00")) {
+		return true
+	}
+	return false
 }
 
 func setSecurityHeaders(h http.Header, r *http.Request, enableCORS bool) {
@@ -539,8 +579,10 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawPath := r.URL.Path
-		if strings.ContainsRune(rawPath, '\x00') || strings.ContainsRune(rawPath, '\\') {
+		if isMalformedOrTraversalPath(rawPath, r.URL.RawPath) {
 			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+			w.Header().Set("Cache-Control", "no-store")
+			setNote(w, "400-bad-path")
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
