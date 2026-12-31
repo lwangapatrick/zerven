@@ -189,6 +189,9 @@ server {
 }
 
 func TestLinuxPackagingDefaultConfigValidates(t *testing.T) {
+	if _, err := os.Stat("packaging/linux/zerven.json"); os.IsNotExist(err) {
+		t.Skip("packaging/ directory not copied in minimal Dockerfile build stage")
+	}
 	var cfg Config
 	if err := applyConfigFile("packaging/linux/zerven.json", flag.NewFlagSet("pkg", flag.ContinueOnError), &cfg); err != nil {
 		t.Fatalf("packaging/linux/zerven.json failed schema decode: %v", err)
