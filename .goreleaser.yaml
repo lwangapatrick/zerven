@@ -32,6 +32,28 @@ archives:
           - zip
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
+nfpms:
+  - id: linux-packages
+    package_name: zerven
+    file_name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    vendor: Lwanga Nyambare
+    homepage: https://github.com/lwangapatrick/zerven
+    maintainer: Lwanga Nyambare <lwangapatrick@users.noreply.github.com>
+    description: Zero-dependency, zero-OS (FROM scratch) static, SPA & reverse-proxy HTTP server in pure Go stdlib.
+    license: Apache-2.0
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/bin
+    contents:
+      - src: ./packaging/linux/zerven.service
+        dst: /lib/systemd/system/zerven.service
+      - src: ./packaging/linux/zerven.json
+        dst: /etc/zerven/zerven.json
+        type: "config|noreplace"
+      - dst: /var/www/html
+        type: dir
+
 checksum:
   name_template: "checksums.txt"
 
