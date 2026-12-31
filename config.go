@@ -30,6 +30,8 @@ type fileConfig struct {
 	RatePerSec        *float64               `json:"rate"`
 	RateBurst         *int                   `json:"burst"`
 	TrustProxy        *bool                  `json:"trust-proxy"`
+	TrustedProxies    *[]string              `json:"trusted-proxies"`
+	MaxBodyBytes      *int64                 `json:"max-body-bytes"`
 	EnvPrefix         *string                `json:"env-prefix"`
 	EnvGlobal         *string                `json:"env-global"`
 	DebugHeaders      *bool                  `json:"debug-headers"`
@@ -67,6 +69,8 @@ func applyFieldsToConfig(file *fileConfig, explicit map[string]bool, cfg *Config
 	useFileValue(explicit["rate"], &cfg.RatePerSec, file.RatePerSec)
 	useFileValue(explicit["burst"], &cfg.RateBurst, file.RateBurst)
 	useFileValue(explicit["trust-proxy"], &cfg.TrustProxy, file.TrustProxy)
+	useFileValue(explicit["trusted-proxies"], &cfg.TrustedProxies, file.TrustedProxies)
+	useFileValue(explicit["max-body-bytes"], &cfg.MaxBodyBytes, file.MaxBodyBytes)
 	useFileValue(explicit["env-prefix"], &cfg.EnvPrefix, file.EnvPrefix)
 	useFileValue(explicit["env-global"], &cfg.EnvGlobal, file.EnvGlobal)
 	useFileValue(explicit["debug-headers"], &cfg.DebugHeaders, file.DebugHeaders)
@@ -141,6 +145,8 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 				RatePerSec:        cfg.RatePerSec,
 				RateBurst:         cfg.RateBurst,
 				TrustProxy:        cfg.TrustProxy,
+				TrustedProxies:    append([]string(nil), cfg.TrustedProxies...),
+				MaxBodyBytes:      cfg.MaxBodyBytes,
 				EnvGlobal:         cfg.EnvGlobal,
 				Environ:           cfg.Environ,
 				DebugHeaders:      cfg.DebugHeaders,

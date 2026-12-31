@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,17 +14,21 @@ import (
 	"strings"
 )
 
-// The four exhaustive directive audit states required by the migration checker:
-// every directive in the input nginx.conf lands in exactly one bucket so the
-// arithmetic proves zero directives were silently dropped.
+// The four directive audit states reported by `zerven from-nginx`:
+// every AST statement node in the parsed configuration (plus expanded `include`
+// directives) is counted independently from `addItem` calls so the bucket sum
+// verifies true AST coverage rather than circular self-counting.
 const (
 	NginxStatusConverted         = "CONVERTED"
 	NginxStatusConvertedWithDiff = "CONVERTED WITH DIFFERENCE"
 	NginxStatusManualReview      = "MANUAL REVIEW"
 	NginxStatusNotApplicable     = "NOT APPLICABLE"
+
+	maxNginxIncludeDepth = 8
+	maxNginxIncludeFiles = 128
 )
 
-// NginxReportItem records the disposition of a single NGINX directive.
+// NginxReportItem records the disposition of a single NGINX directive or block header.
 type NginxReportItem struct {
 	File      string `json:"file"`
 	Line      int    `json:"line"`
@@ -33,8 +38,9 @@ type NginxReportItem struct {
 	Note      string `json:"note"`
 }
 
-// NginxImportResult contains the generated `zerven.json` alongside a complete
-// line-by-line directive audit report whose four status counts sum to `TotalDirectives`.
+// NginxImportResult contains the generated `zerven.json` alongside a line-by-line
+// directive audit report whose four status counts must equal `TotalDirectives`
+// (computed independently from the parsed AST).
 type NginxImportResult struct {
 	JSONBytes          []byte
 	Items              []NginxReportItem
@@ -62,7 +68,6 @@ func (r *NginxImportResult) addItem(file string, line int, args []string, status
 		Target:    target,
 		Note:      note,
 	})
-	r.TotalDirectives++
 	switch status {
 	case NginxStatusConverted:
 		r.ConvertedCount++
@@ -76,12 +81,12 @@ func (r *NginxImportResult) addItem(file string, line int, args []string, status
 }
 
 // WriteReport prints the human-readable directive audit report, leading with the
-// manual-review count and verifying that all four buckets sum to TotalDirectives.
+// manual-review count and stating clearly what `0 manual-review items` means.
 func (r *NginxImportResult) WriteReport(w io.Writer) {
-	headline := fmt.Sprintf("0 manual-review items — ready to run (%d directives accounted for: %d converted, %d converted-with-difference, 0 manual-review, %d not-applicable)",
+	headline := fmt.Sprintf("0 manual-review items (%d directives classified: %d converted, %d converted-with-difference, 0 manual-review, %d not-applicable; review CONVERTED WITH DIFFERENCE notes before cutover — not a formal proof of behavioural equivalence)",
 		r.TotalDirectives, r.ConvertedCount, r.ConvertedDiffCount, r.NotApplicableCount)
 	if r.ManualReviewCount > 0 {
-		headline = fmt.Sprintf("%d item(s) need your decision before switching (%d directives accounted for: %d manual-review, %d converted, %d converted-with-difference, %d not-applicable)",
+		headline = fmt.Sprintf("%d item(s) need your decision before switching (%d directives classified: %d manual-review, %d converted, %d converted-with-difference, %d not-applicable)",
 			r.ManualReviewCount, r.TotalDirectives, r.ManualReviewCount, r.ConvertedCount, r.ConvertedDiffCount, r.NotApplicableCount)
 	}
 	_, _ = fmt.Fprintf(w, "zerven from-nginx audit: %s\n", headline)
@@ -103,6 +108,21 @@ type nginxStmt struct {
 	Block []nginxStmt // nil for `;` directives; non-nil for `{ ... }` blocks
 	File  string
 	Line  int
+}
+
+// countASTStatements independently counts every directive and block header in `stmts`.
+func countASTStatements(stmts []nginxStmt) int {
+	total := 0
+	for _, st := range stmts {
+		if len(st.Args) == 0 {
+			continue
+		}
+		total++
+		if st.Block != nil {
+			total += countASTStatements(st.Block)
+		}
+	}
+	return total
 }
 
 type nginxToken struct {
@@ -272,33 +292,41 @@ type parsedUpstream struct {
 }
 
 type exportedJSONConfig struct {
-	Root       string                        `json:"root,omitempty"`
-	SPA        bool                          `json:"spa,omitempty"`
-	List       bool                          `json:"list,omitempty"`
-	Gzip       *bool                         `json:"gzip,omitempty"`
-	Quiet      bool                          `json:"quiet,omitempty"`
-	LogFormat  string                        `json:"log-format,omitempty"`
-	Immutable  []string                      `json:"immutable,omitempty"`
-	Proxy      []string                      `json:"proxy,omitempty"`
-	LBStrategy string                        `json:"lb-strategy,omitempty"`
-	Rewrite    []string                      `json:"rewrite,omitempty"`
-	Rate       float64                       `json:"rate,omitempty"`
-	Burst      int                           `json:"burst,omitempty"`
-	TLSCert    string                        `json:"tls-cert,omitempty"`
-	TLSKey     string                        `json:"tls-key,omitempty"`
-	Sites      map[string]exportedJSONConfig `json:"sites,omitempty"`
+	Root         string                        `json:"root,omitempty"`
+	SPA          bool                          `json:"spa,omitempty"`
+	List         bool                          `json:"list,omitempty"`
+	Gzip         *bool                         `json:"gzip,omitempty"`
+	Quiet        bool                          `json:"quiet,omitempty"`
+	LogFormat    string                        `json:"log-format,omitempty"`
+	Immutable    []string                      `json:"immutable,omitempty"`
+	Proxy        []string                      `json:"proxy,omitempty"`
+	LBStrategy   string                        `json:"lb-strategy,omitempty"`
+	Rewrite      []string                      `json:"rewrite,omitempty"`
+	Rate         float64                       `json:"rate,omitempty"`
+	Burst        int                           `json:"burst,omitempty"`
+	MaxBodyBytes int64                         `json:"max-body-bytes,omitempty"`
+	TLSCert      string                        `json:"tls-cert,omitempty"`
+	TLSKey       string                        `json:"tls-key,omitempty"`
+	Sites        map[string]exportedJSONConfig `json:"sites,omitempty"`
 }
 
 // ConvertNginxFiles reads one or more standalone `nginx.conf` / `sites-enabled/*.conf`
-// files, generates a deterministic `zerven.json`, and audits every directive into
-// `CONVERTED`, `CONVERTED WITH DIFFERENCE`, `MANUAL REVIEW`, or `NOT APPLICABLE`.
+// files, generates a deterministic `zerven.json`, and classifies every parsed AST
+// directive and block header into `CONVERTED`, `CONVERTED WITH DIFFERENCE`,
+// `MANUAL REVIEW`, or `NOT APPLICABLE`.
 func ConvertNginxFiles(paths []string) (*NginxImportResult, error) {
 	if len(paths) == 0 {
 		return nil, errors.New("at least one nginx configuration file path is required")
 	}
 	var allStmts []nginxStmt
 	baseDir := filepath.Dir(paths[0])
+	inStack := make(map[string]bool)
 	for _, p := range paths {
+		if canon, err := filepath.EvalSymlinks(p); err == nil {
+			inStack[canon] = true
+		} else if abs, err := filepath.Abs(p); err == nil {
+			inStack[abs] = true
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return nil, fmt.Errorf("read %q: %w", p, err)
@@ -314,7 +342,7 @@ func ConvertNginxFiles(paths []string) (*NginxImportResult, error) {
 		}
 		allStmts = append(allStmts, stmts...)
 	}
-	return convertNginxAST(allStmts, baseDir)
+	return convertNginxAST(allStmts, baseDir, inStack)
 }
 
 func ConvertNginxString(src, baseDir string) (*NginxImportResult, error) {
@@ -327,97 +355,370 @@ func ConvertNginxString(src, baseDir string) (*NginxImportResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return convertNginxAST(stmts, baseDir)
+	return convertNginxAST(stmts, baseDir, make(map[string]bool))
 }
 
-func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error) {
-	res := &NginxImportResult{}
+type includeExpandState struct {
+	baseDir       string
+	inStack       map[string]bool
+	filesIncluded int
+	auditItems    int // number of `addItem` rows recorded directly during `include` resolution
+}
 
-	// 1. Expand local `include` directives recursively across top-level, `http`, `server`, and `location` blocks (e.g. `sites-enabled/*`, `proxy_params`, Certbot `options-ssl-nginx.conf`).
-	expandedAST, err := expandNginxIncludes(res, ast, baseDir, 0)
+func isIgnoredIncludeArtifact(path string) bool {
+	base := filepath.Base(path)
+	if base == ".DS_Store" || strings.HasPrefix(base, ".#") || strings.HasSuffix(base, "~") {
+		return true
+	}
+	for _, suf := range []string{".bak", ".swp", ".swo", ".orig", ".rpmsave", ".rpmnew", ".dpkg-old", ".dpkg-dist", ".dpkg-new", ".ucf-old", ".ucf-dist", ".ucf-new"} {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func expandNginxIncludes(res *NginxImportResult, stmts []nginxStmt, stState *includeExpandState, depth int) ([]nginxStmt, error) {
+	var out []nginxStmt
+	for _, st := range stmts {
+		if len(st.Args) == 0 {
+			continue
+		}
+		if st.Block != nil {
+			expandedChild, err := expandNginxIncludes(res, st.Block, stState, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			st.Block = expandedChild
+			out = append(out, st)
+			continue
+		}
+		if st.Args[0] != "include" {
+			out = append(out, st)
+			continue
+		}
+		if len(st.Args) != 2 {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed include directive (expected single path or glob)")
+			stState.auditItems++
+			continue
+		}
+
+		incTarget := st.Args[1]
+		if filepath.Base(incTarget) == "mime.types" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "standard web MIME types are built directly into zerven")
+			stState.auditItems++
+			continue
+		}
+		if stState.baseDir == "" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "included file was not provided — pass included files explicitly so no directives are missed")
+			stState.auditItems++
+			continue
+		}
+		if depth > maxNginxIncludeDepth {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", fmt.Sprintf("nested include depth exceeds %d — inspect included snippets manually", maxNginxIncludeDepth))
+			stState.auditItems++
+			continue
+		}
+
+		pattern := incTarget
+		if !filepath.IsAbs(pattern) {
+			pattern = filepath.Join(stState.baseDir, incTarget)
+		}
+		matches, globErr := filepath.Glob(pattern)
+		if globErr != nil {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", fmt.Sprintf("invalid include glob %q: %v", incTarget, globErr))
+			stState.auditItems++
+			continue
+		}
+		if len(matches) == 0 && !filepath.IsAbs(incTarget) && st.File != "" {
+			fileDir := filepath.Dir(st.File)
+			if fileDir != "." && fileDir != stState.baseDir {
+				altPattern := filepath.Join(fileDir, incTarget)
+				if altMatches, altErr := filepath.Glob(altPattern); altErr == nil && len(altMatches) > 0 {
+					matches = altMatches
+					pattern = altPattern
+				}
+			}
+		}
+		sort.Strings(matches)
+		isWildcard := strings.ContainsAny(incTarget, "*?[")
+		if len(matches) == 0 {
+			if isWildcard {
+				if dirInfo, statErr := os.Stat(filepath.Dir(pattern)); statErr == nil && dirInfo.IsDir() {
+					res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
+						fmt.Sprintf("wildcard include directory %q exists and is empty (0 matching files)", filepath.Dir(pattern)))
+					stState.auditItems++
+					continue
+				}
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+				fmt.Sprintf("include pattern %q (resolved %q) matched 0 local files — verify path or missing directory", incTarget, pattern))
+			stState.auditItems++
+			continue
+		}
+
+		var validFiles []string
+		for _, m := range matches {
+			fi, stErr := os.Stat(m)
+			if stErr != nil {
+				res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", fmt.Sprintf("unable to stat included path: %v", stErr))
+				stState.auditItems++
+				continue
+			}
+			if fi.IsDir() {
+				if isWildcard {
+					res.addItem(m, 1, []string{"include", m}, NginxStatusNotApplicable, "", "skipped subdirectory matched by wildcard include glob")
+				} else {
+					res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", "include target is a directory rather than a configuration file")
+				}
+				stState.auditItems++
+				continue
+			}
+			if isWildcard && isIgnoredIncludeArtifact(m) {
+				res.addItem(m, 1, []string{"include", m}, NginxStatusNotApplicable, "", "skipped package/editor backup file matched by wildcard include glob")
+				stState.auditItems++
+				continue
+			}
+			validFiles = append(validFiles, m)
+		}
+
+		if len(validFiles) == 0 {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", fmt.Sprintf("wildcard include %q matched 0 configuration files after filtering directories/backups", pattern))
+			stState.auditItems++
+			continue
+		}
+
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "", fmt.Sprintf("expanded %d file(s) from %q", len(validFiles), pattern))
+		stState.auditItems++
+
+		for _, m := range validFiles {
+			canon := m
+			if resolved, eErr := filepath.EvalSymlinks(m); eErr == nil {
+				canon = resolved
+			} else if abs, aErr := filepath.Abs(m); aErr == nil {
+				canon = abs
+			}
+			if stState.inStack[canon] {
+				res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", fmt.Sprintf("cyclic include detected for %q — skipped recursion", canon))
+				stState.auditItems++
+				continue
+			}
+			if stState.filesIncluded >= maxNginxIncludeFiles {
+				res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", fmt.Sprintf("include file count limit (%d) reached — inspect remaining files manually", maxNginxIncludeFiles))
+				stState.auditItems++
+				continue
+			}
+			incBytes, rErr := os.ReadFile(m)
+			if rErr != nil {
+				res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", fmt.Sprintf("unable to read included file: %v", rErr))
+				stState.auditItems++
+				continue
+			}
+			stState.filesIncluded++
+			incToks, tErr := tokenizeNginx(string(incBytes))
+			if tErr != nil {
+				return nil, fmt.Errorf("%s: %w", m, tErr)
+			}
+			p2 := 0
+			incAST, pErr := parseNginxBlock(incToks, &p2, true, m)
+			if pErr != nil {
+				return nil, pErr
+			}
+			stState.inStack[canon] = true
+			expandedInc, eErr := expandNginxIncludes(res, incAST, stState, depth+1)
+			delete(stState.inStack, canon)
+			if eErr != nil {
+				return nil, eErr
+			}
+			out = append(out, expandedInc...)
+		}
+	}
+	return out, nil
+}
+
+// auditManualSubtree classifies a block header AND recursively marks every nested
+// directive inside it as `MANUAL REVIEW` so zero child directives disappear from the audit.
+func auditManualSubtree(res *NginxImportResult, st nginxStmt, headerNote, childNote string) {
+	res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", headerNote)
+	for _, ch := range st.Block {
+		if len(ch.Args) == 0 {
+			continue
+		}
+		auditManualSubtree(res, ch, childNote, childNote)
+	}
+}
+
+// auditNotApplicableSubtree classifies a non-HTTP process block (such as `events { ... }`)
+// and every child directive inside it as `NOT APPLICABLE`.
+func auditNotApplicableSubtree(res *NginxImportResult, st nginxStmt, note string) {
+	res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", note)
+	for _, ch := range st.Block {
+		if len(ch.Args) == 0 {
+			continue
+		}
+		auditNotApplicableSubtree(res, ch, note)
+	}
+}
+
+func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (*NginxImportResult, error) {
+	res := &NginxImportResult{}
+	incState := &includeExpandState{
+		baseDir: baseDir,
+		inStack: inStack,
+	}
+
+	expandedAST, err := expandNginxIncludes(res, ast, incState, 0)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. Unwrap `http { ... }` and audit top-level process directives (`worker_processes`, `events`, `load_module`).
-	var expanded []nginxStmt
+	// Compute TotalDirectives independently from the AST before walking directives.
+	res.TotalDirectives = incState.auditItems + countASTStatements(expandedAST)
+
+	var httpStmts []nginxStmt
 	for _, st := range expandedAST {
 		if len(st.Args) == 0 {
 			continue
 		}
 		switch st.Args[0] {
 		case "http":
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "unwrapped HTTP configuration context")
 			if st.Block != nil {
-				expanded = append(expanded, st.Block...)
+				httpStmts = append(httpStmts, st.Block...)
 			}
-		case "events", "worker_processes", "worker_rlimit_nofile", "pid", "user", "daemon", "pcre_jit":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "Go runtime manages goroutine scheduling, epoll/kqueue & process lifecycle automatically")
+		case "events":
+			auditNotApplicableSubtree(res, st, "Go runtime manages goroutine scheduling, epoll/kqueue & connection concurrency automatically")
+		case "worker_processes", "worker_rlimit_nofile", "pid", "user", "daemon", "pcre_jit":
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block syntax on process directive", "nested directive inside unexpected block")
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "Go runtime & systemd manage process lifecycle and worker scheduling automatically")
+			}
 		case "error_log":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "", "zerven writes operational logs to stderr for systemd/container capture; check log-shipping assumptions")
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block on error_log", "nested directive inside error_log")
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "", "zerven writes operational logs to stderr for systemd/container capture; check log-shipping assumptions")
+			}
 		case "load_module":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "dynamic NGINX C module has no zerven equivalent — verify what behaviour this module provides")
+			auditManualSubtree(res, st, "dynamic NGINX C module has no zerven equivalent — verify what behaviour this module provides", "nested directive inside load_module")
+		case "stream", "mail":
+			auditManualSubtree(res, st, fmt.Sprintf("NGINX %q subsystem (L4 TCP/UDP or mail proxy) is outside zerven's HTTP scope", st.Args[0]),
+				fmt.Sprintf("child directive inside unsupported %q block requires manual migration", st.Args[0]))
 		default:
-			expanded = append(expanded, st)
+			httpStmts = append(httpStmts, st)
 		}
 	}
 
 	upstreams := make(map[string]parsedUpstream)
 	var globalRate float64
+	var globalMaxBody int64
+	var globalGzip *bool
 	globalStrategy := ""
+	rateZones := 0
 	var serverBlocks []nginxStmt
 
-	for _, st := range expanded {
+	for _, st := range httpStmts {
 		if len(st.Args) == 0 {
 			continue
 		}
 		switch st.Args[0] {
 		case "upstream":
 			if len(st.Args) >= 2 && st.Block != nil {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, st.Args[1], fmt.Sprintf("parsed upstream pool %q", st.Args[1]))
 				up := auditUpstreamBlock(res, st, st.Block)
 				upstreams[st.Args[1]] = up
 				if up.strategy == "least-conn" {
 					globalStrategy = "least-conn"
 				}
 			} else {
-				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed upstream block")
+				auditManualSubtree(res, st, "malformed upstream block", "child directive inside malformed upstream block")
 			}
 		case "limit_req_zone":
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block on limit_req_zone", "nested directive")
+				continue
+			}
+			rateZones++
 			rVal := 0.0
 			for _, a := range st.Args[1:] {
 				if strings.HasPrefix(a, "rate=") {
 					rVal = parseNginxRate(strings.TrimPrefix(a, "rate="))
 				}
 			}
-			if rVal > 0 {
+			if rateZones > 1 {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+					"multiple limit_req_zone definitions detected — zerven supports one token-bucket rate per site; choose per-site rates manually")
+			} else if rVal > 0 {
 				globalRate = rVal
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("rate=%v", rVal),
-					"translated to per-IP token-bucket rate limit across site (verify semantics vs NGINX per-zone shared memory)")
+					"translated to per-IP token-bucket rate limit across site (verify key & zone semantics vs NGINX shared memory)")
 			} else {
 				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "could not parse rate= from limit_req_zone")
 			}
 		case "server":
 			if st.Block != nil {
 				serverBlocks = append(serverBlocks, st)
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed server directive without '{ ... }' block")
 			}
 		case "sendfile", "tcp_nopush", "tcp_nodelay", "types_hash_max_size", "default_type", "keepalive_timeout", "server_tokens", "charset":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "handled automatically by Go net/http & zerven defaults (no version banner emitted)")
-		case "gzip", "gzip_vary", "gzip_proxied", "gzip_comp_level", "gzip_buffers", "gzip_http_version", "gzip_min_length", "gzip_types":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip=true",
-				"zerven serves pre-compressed .br/.zst/.gz sidecars ('zerven -precompress') + pooled live gzip")
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block syntax", "nested directive")
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "handled automatically by Go net/http & zerven defaults (no version banner emitted)")
+			}
+		case "types":
+			auditNotApplicableSubtree(res, st, "MIME type mappings are built directly into zerven")
+		case "gzip":
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block on gzip", "nested directive")
+			} else if len(st.Args) >= 2 && st.Args[1] == "off" {
+				f := false
+				globalGzip = &f
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "gzip=false", "preserved explicit 'gzip off' across server")
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip=true",
+					"zerven serves pre-compressed .br/.zst/.gz sidecars ('zerven -precompress') + pooled live gzip")
+			}
+		case "gzip_vary", "gzip_proxied", "gzip_comp_level", "gzip_buffers", "gzip_http_version", "gzip_min_length", "gzip_types":
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block syntax", "nested directive")
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip",
+					"zerven uses built-in compressible MIME types (>= 1 KB) and pre-compressed sidecars")
+			}
 		case "access_log", "log_format", "error_log":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, `log-format="json"`,
-				"zerven writes structured JSON or text access logs to stderr; verify downstream log collectors if custom format is expected")
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block syntax", "nested directive")
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, `log-format="json"`,
+					"zerven writes structured JSON or text access logs to stderr rather than custom file paths/formats; verify downstream log collectors")
+			}
+		case "client_max_body_size":
+			if st.Block == nil && len(st.Args) >= 2 {
+				if nBytes, ok := parseNginxByteSize(st.Args[1]); ok {
+					globalMaxBody = nBytes
+					res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("max-body-bytes=%d", nBytes),
+						"enforced request body cap on reverse-proxied requests (0 disables limit)")
+					continue
+				}
+			}
+			auditManualSubtree(res, st, "could not parse client_max_body_size value", "nested directive")
 		case "map", "geo", "split_clients":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-				fmt.Sprintf("%s dynamic variable mapping has no declarative zerven equivalent — review dependent routes manually", st.Args[0]))
+			auditManualSubtree(res, st,
+				fmt.Sprintf("%s dynamic variable mapping has no declarative zerven equivalent — review dependent routes manually", st.Args[0]),
+				fmt.Sprintf("mapping entry inside %q requires manual review", st.Args[0]))
 		case "proxy_cache_path", "fastcgi_cache_path":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-				"zerven does not implement upstream response disk caching — keep a CDN/cache in front if required")
+			auditManualSubtree(res, st, "zerven does not implement upstream response disk caching — keep a CDN/cache in front if required", "nested cache directive")
 		case "limit_conn_zone":
-			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-				"concurrent-connection zone limit has no zerven equivalent (only request-rate token bucket is supported)")
+			auditManualSubtree(res, st, "concurrent-connection zone limit has no zerven equivalent (only request-rate token bucket is supported)", "nested directive")
 		default:
-			auditCommonDirective(res, st, nil, "", upstreams)
+			var dummy exportedJSONConfig
+			auditCommonDirective(res, st, &dummy, "", upstreams, nil)
+			if dummy.MaxBodyBytes > 0 {
+				globalMaxBody = dummy.MaxBodyBytes
+			}
 		}
 	}
 
@@ -428,24 +729,45 @@ func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error
 	type convertedServer struct {
 		hosts []string
 		cfg   exportedJSONConfig
+		ports map[string]bool
+		file  string
+		line  int
 	}
 	var servers []convertedServer
+	activePorts := make(map[string]bool)
 
 	for _, sb := range serverBlocks {
-		hosts, scfg, skipAsHTTPSRedirect := auditServerBlock(res, sb, upstreams)
+		hosts, scfg, ports, skipAsHTTPSRedirect := auditServerBlock(res, sb, upstreams)
 		if skipAsHTTPSRedirect {
 			continue
 		}
-		servers = append(servers, convertedServer{hosts: hosts, cfg: scfg})
+		for p := range ports {
+			activePorts[p] = true
+		}
+		servers = append(servers, convertedServer{hosts: hosts, cfg: scfg, ports: ports, file: sb.File, line: sb.Line})
 	}
 
 	if len(servers) == 0 {
 		return nil, errors.New("only HTTP->HTTPS redirect stub blocks were found; provide at least one active server block")
 	}
 
+	// If active server blocks listen on multiple distinct ports (e.g. :80 AND :443 active non-redirect, or :8080 AND :9090),
+	// flag an explicit listener-equivalence manual review on the conflicting server block(s).
+	if len(activePorts) > 1 {
+		var plist []string
+		for p := range activePorts {
+			plist = append(plist, p)
+		}
+		sort.Strings(plist)
+		// Reclassify the first `server` header item to MANUAL REVIEW (without adding an extra synthetic AST node!)
+		markMultiPortListenerManualReview(res, plist)
+	}
+
 	var out exportedJSONConfig
 	out.LogFormat = "json"
 	out.Rate = globalRate
+	out.MaxBodyBytes = globalMaxBody
+	out.Gzip = globalGzip
 	out.LBStrategy = globalStrategy
 
 	namedHostsCount := 0
@@ -462,7 +784,9 @@ func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error
 		out.Root = sv.Root
 		out.SPA = sv.SPA
 		out.List = sv.List
-		out.Gzip = sv.Gzip
+		if sv.Gzip != nil {
+			out.Gzip = sv.Gzip
+		}
 		out.Quiet = sv.Quiet
 		out.Immutable = sv.Immutable
 		out.Proxy = sv.Proxy
@@ -470,12 +794,16 @@ func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error
 		if sv.Burst > 0 {
 			out.Burst = sv.Burst
 		}
+		if sv.MaxBodyBytes > 0 {
+			out.MaxBodyBytes = sv.MaxBodyBytes
+		}
 		out.TLSCert = sv.TLSCert
 		out.TLSKey = sv.TLSKey
 		res.Summary = append(res.Summary, fmt.Sprintf("generated single-site zerven.json (root=%q spa=%v proxies=%d rewrites=%d)",
 			out.Root, out.SPA, len(out.Proxy), len(out.Rewrite)))
 	} else {
 		out.Sites = make(map[string]exportedJSONConfig)
+		seenDefaultCatchAll := false
 		for idx, sv := range servers {
 			if sv.cfg.Burst > out.Burst {
 				out.Burst = sv.cfg.Burst
@@ -486,22 +814,28 @@ func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error
 			}
 			for _, h := range hostKeys {
 				if h == "_" || h == "" {
+					if seenDefaultCatchAll {
+						markServerNameManualReview(res, h, "multiple catch-all ('_') server blocks detected — consolidate default server routes manually")
+						continue
+					}
+					seenDefaultCatchAll = true
 					out.Root = sv.cfg.Root
 					out.SPA = sv.cfg.SPA
 					out.Proxy = sv.cfg.Proxy
 					out.Rewrite = sv.cfg.Rewrite
 					continue
 				}
-				if _, err := normalizeSitePattern(h); err != nil {
-					res.addItem("server_name", 0, []string{"server_name", h}, NginxStatusManualReview, "",
-						fmt.Sprintf("regex or non-standard server_name %q is not supported in zerven sites (%v)", h, err))
+				normH, nErr := normalizeSitePattern(h)
+				if nErr != nil {
+					markServerNameManualReview(res, h, fmt.Sprintf("regex or non-standard server_name %q is not supported in zerven sites (%v)", h, nErr))
 					continue
 				}
-				if existing, exists := out.Sites[h]; exists {
-					out.Sites[h] = mergeExportedSiteConfig(existing, sv.cfg)
-				} else {
-					out.Sites[h] = sv.cfg
+				if _, dup := out.Sites[normH]; dup {
+					markServerNameManualReview(res, h,
+						fmt.Sprintf("multiple active server blocks define server_name %q — consolidate into one server block manually to avoid ambiguous routing", h))
+					continue
 				}
+				out.Sites[normH] = sv.cfg
 			}
 		}
 		res.Summary = append(res.Summary, fmt.Sprintf("generated multi-domain zerven.json (%d virtual hosts, %d upstream pools)", len(out.Sites), len(upstreams)))
@@ -515,11 +849,68 @@ func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error
 	return res, nil
 }
 
+// upgradeItemToManualReview upgrades an existing `NginxReportItem` in-place to
+// `MANUAL REVIEW` while adjusting the bucket counters so `TotalDirectives`
+// remains strictly equal to the AST node count.
+func upgradeItemToManualReview(res *NginxImportResult, idx int, newNote string) {
+	old := res.Items[idx].Status
+	if old == NginxStatusManualReview {
+		res.Items[idx].Note = newNote
+		return
+	}
+	switch old {
+	case NginxStatusConverted:
+		res.ConvertedCount--
+	case NginxStatusConvertedWithDiff:
+		res.ConvertedDiffCount--
+	case NginxStatusNotApplicable:
+		res.NotApplicableCount--
+	}
+	res.Items[idx].Status = NginxStatusManualReview
+	res.Items[idx].Note = newNote
+	res.ManualReviewCount++
+}
+
+func markMultiPortListenerManualReview(res *NginxImportResult, ports []string) {
+	msg := fmt.Sprintf("multiple distinct active listener ports %v detected across server blocks — a single zerven instance binds one TCP port; split ports across separate units or an edge proxy", ports)
+	for i := range res.Items {
+		if strings.HasPrefix(res.Items[i].Directive, "listen ") && res.Items[i].Status != NginxStatusManualReview {
+			upgradeItemToManualReview(res, i, msg)
+			return
+		}
+	}
+	for i := range res.Items {
+		if res.Items[i].Directive == "server" {
+			upgradeItemToManualReview(res, i, msg)
+			return
+		}
+	}
+}
+
+func markServerNameManualReview(res *NginxImportResult, hostToken, msg string) {
+	for i := len(res.Items) - 1; i >= 0; i-- {
+		if strings.HasPrefix(res.Items[i].Directive, "server_name") && (hostToken == "" || strings.Contains(res.Items[i].Directive, hostToken)) {
+			upgradeItemToManualReview(res, i, msg)
+			return
+		}
+	}
+	for i := len(res.Items) - 1; i >= 0; i-- {
+		if res.Items[i].Directive == "server" {
+			upgradeItemToManualReview(res, i, msg)
+			return
+		}
+	}
+}
+
 func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxStmt) parsedUpstream {
 	var up parsedUpstream
 	poolName := parent.Args[1]
 	for _, st := range stmts {
 		if len(st.Args) == 0 {
+			continue
+		}
+		if st.Block != nil {
+			auditManualSubtree(res, st, fmt.Sprintf("unexpected nested block %q inside upstream %q", st.Args[0], poolName), "nested directive inside upstream")
 			continue
 		}
 		switch st.Args[0] {
@@ -538,6 +929,12 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed upstream server entry")
 				continue
 			}
+			rawAddr := st.Args[1]
+			if strings.HasPrefix(rawAddr, "unix:") {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+					fmt.Sprintf("Unix socket upstream %q in pool %q is not supported by zerven HTTP reverse proxy", rawAddr, poolName))
+				continue
+			}
 			isDown := false
 			hasExtraOpts := false
 			for _, opt := range st.Args[2:] {
@@ -549,10 +946,10 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 			}
 			if isDown {
 				res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
-					fmt.Sprintf("omitted server %q marked 'down' in upstream %q", st.Args[1], poolName))
+					fmt.Sprintf("omitted server %q marked 'down' in upstream %q", rawAddr, poolName))
 				continue
 			}
-			addr := st.Args[1]
+			addr := rawAddr
 			if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
 				addr = "http://" + addr
 			}
@@ -572,31 +969,53 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 	return up
 }
 
-func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream) (hosts []string, cfg exportedJSONConfig, isHTTPSRedirectStub bool) {
-	// Pre-detect pure port-80 -> HTTPS redirect stub blocks (`listen 80; return 301 https://$host$request_uri;`)
+func auditPort80RedirectStubTree(res *NginxImportResult, sb nginxStmt) {
+	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConvertedWithDiff, "port-80->https",
+		"omitted port-80 HTTP->HTTPS redirect block (a single zerven process binds one port; enforce HTTP->HTTPS at your edge/firewall or a separate port-80 redirect unit)")
+	for _, st := range sb.Block {
+		if len(st.Args) == 0 {
+			continue
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "port-80->https",
+			"part of omitted port-80 HTTP->HTTPS redirect stub")
+		for _, inner := range st.Block {
+			if len(inner.Args) == 0 {
+				continue
+			}
+			auditNotApplicableSubtree(res, inner, "part of omitted port-80 HTTP->HTTPS redirect stub")
+		}
+	}
+}
+
+func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream) (hosts []string, cfg exportedJSONConfig, ports map[string]bool, isHTTPSRedirectStub bool) {
+	ports = make(map[string]bool)
 	if isPurePort80HTTPSRedirectStub(sb.Block) {
-		res.addItem(sb.File, sb.Line, []string{"server", "(port-80->https redirect)"}, NginxStatusNotApplicable, "",
-			"skipped HTTP->HTTPS port-80 redirect stub block (terminate TLS at your edge or bind zerven on :443)")
-		return nil, cfg, true
+		auditPort80RedirectStubTree(res, sb)
+		return nil, cfg, ports, true
 	}
 
+	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConverted, "virtual-host", "parsed server block")
 	for _, st := range sb.Block {
 		if len(st.Args) == 0 {
 			continue
 		}
 		switch st.Args[0] {
 		case "server_name":
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block on server_name", "nested directive")
+				continue
+			}
 			for _, h := range st.Args[1:] {
 				hosts = append(hosts, strings.TrimSpace(h))
 			}
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, strings.Join(hosts, ","), "mapped server_name to virtual host")
 		case "location":
-			auditLocationBlock(res, st, &cfg, upstreams)
+			auditLocationBlock(res, st, &cfg, upstreams, ports)
 		default:
-			auditCommonDirective(res, st, &cfg, "/", upstreams)
+			auditCommonDirective(res, st, &cfg, "/", upstreams, ports)
 		}
 	}
-	return hosts, cfg, false
+	return hosts, cfg, ports, false
 }
 
 func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
@@ -606,13 +1025,27 @@ func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
 			continue
 		}
 		switch st.Args[0] {
-		case "listen", "server_name":
+		case "listen":
 			for _, a := range st.Args[1:] {
-				if a == "ssl" || strings.Contains(a, "443") {
+				if a == "ssl" || a == "quic" || strings.HasPrefix(a, "unix:") {
 					return false
 				}
 			}
+			host, port := parseListenHostPort(st.Args[1:])
+			if port != "" && port != "80" {
+				return false
+			}
+			if host != "" && host != "*" && host != "0.0.0.0" && host != "::" && host != "[::]" {
+				return false
+			}
+		case "server_name":
+			if st.Block != nil {
+				return false
+			}
 		case "return":
+			if st.Block != nil {
+				return false
+			}
 			if len(st.Args) >= 3 && (st.Args[1] == "301" || st.Args[1] == "302" || st.Args[1] == "307" || st.Args[1] == "308") && strings.HasPrefix(st.Args[2], "https://") {
 				hasHTTPSReturn = true
 			} else if len(st.Args) == 2 && st.Args[1] == "404" {
@@ -621,10 +1054,14 @@ func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
 				return false
 			}
 		case "if":
-			if len(st.Block) == 0 {
+			// Only accept Certbot's `if ($host = <domain>) { return 301 https://...; }` check.
+			if len(st.Block) == 0 || !strings.Contains(strings.Join(st.Args[1:], " "), "$host") {
 				return false
 			}
 			for _, inner := range st.Block {
+				if inner.Block != nil {
+					return false
+				}
 				if len(inner.Args) >= 3 && inner.Args[0] == "return" &&
 					(inner.Args[1] == "301" || inner.Args[1] == "302" || inner.Args[1] == "307" || inner.Args[1] == "308") &&
 					strings.HasPrefix(inner.Args[2], "https://") {
@@ -640,156 +1077,140 @@ func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
 	return hasHTTPSReturn
 }
 
-func expandNginxIncludes(res *NginxImportResult, stmts []nginxStmt, baseDir string, depth int) ([]nginxStmt, error) {
-	var out []nginxStmt
-	for _, st := range stmts {
-		if st.Block != nil {
-			expandedChild, err := expandNginxIncludes(res, st.Block, baseDir, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			st.Block = expandedChild
-			out = append(out, st)
-			continue
-		}
-		if len(st.Args) != 2 || st.Args[0] != "include" {
-			out = append(out, st)
-			continue
-		}
-
-		incTarget := st.Args[1]
-		if filepath.Base(incTarget) == "mime.types" {
-			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "standard web MIME types are built directly into zerven")
-			continue
-		}
-		if baseDir == "" {
-			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "included file was not provided — pass included files explicitly so no directives are missed")
-			continue
-		}
-		if depth > 8 {
-			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "nested include depth > 8 — inspect included snippets manually")
-			continue
-		}
-
-		pattern := incTarget
-		if !filepath.IsAbs(pattern) {
-			pattern = filepath.Join(baseDir, incTarget)
-		}
-		matches, _ := filepath.Glob(pattern)
-		if len(matches) == 0 && !filepath.IsAbs(incTarget) && st.File != "" {
-			fileDir := filepath.Dir(st.File)
-			if fileDir != "." && fileDir != baseDir {
-				altPattern := filepath.Join(fileDir, incTarget)
-				matches, _ = filepath.Glob(altPattern)
-				if len(matches) > 0 {
-					pattern = altPattern
-				}
-			}
-		}
-		sort.Strings(matches)
-		if len(matches) == 0 {
-			if strings.ContainsAny(incTarget, "*?[") {
-				if dirInfo, statErr := os.Stat(filepath.Dir(pattern)); statErr == nil && dirInfo.IsDir() {
-					res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
-						fmt.Sprintf("wildcard include directory %q is empty (0 matching files)", filepath.Dir(incTarget)))
-					continue
-				}
-			}
-			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-				fmt.Sprintf("include pattern %q matched 0 local files — inspect included snippets manually", incTarget))
-			continue
-		}
-
-		res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "", fmt.Sprintf("expanded %d included file(s)", len(matches)))
-		for _, m := range matches {
-			incBytes, rErr := os.ReadFile(m)
-			if rErr != nil {
-				res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", fmt.Sprintf("unable to read included file: %v", rErr))
-				continue
-			}
-			incToks, tErr := tokenizeNginx(string(incBytes))
-			if tErr != nil {
-				return nil, fmt.Errorf("%s: %w", m, tErr)
-			}
-			p2 := 0
-			incAST, pErr := parseNginxBlock(incToks, &p2, true, m)
-			if pErr != nil {
-				return nil, pErr
-			}
-			expandedInc, eErr := expandNginxIncludes(res, incAST, baseDir, depth+1)
-			if eErr != nil {
-				return nil, eErr
-			}
-			out = append(out, expandedInc...)
-		}
-	}
-	return out, nil
-}
-
-func mergeExportedSiteConfig(dst, src exportedJSONConfig) exportedJSONConfig {
-	if dst.Root == "" {
-		dst.Root = src.Root
-	}
-	dst.SPA = dst.SPA || src.SPA
-	dst.List = dst.List || src.List
-	if dst.Gzip == nil {
-		dst.Gzip = src.Gzip
-	}
-	dst.Quiet = dst.Quiet || src.Quiet
-	for _, imm := range src.Immutable {
-		dst.Immutable = appendUniqueStr(dst.Immutable, imm)
-	}
-	for _, prx := range src.Proxy {
-		dst.Proxy = appendUniqueStr(dst.Proxy, prx)
-	}
-	for _, rw := range src.Rewrite {
-		dst.Rewrite = appendUniqueStr(dst.Rewrite, rw)
-	}
-	if src.Burst > dst.Burst {
-		dst.Burst = src.Burst
-	}
-	if dst.TLSCert == "" {
-		dst.TLSCert = src.TLSCert
-	}
-	if dst.TLSKey == "" {
-		dst.TLSKey = src.TLSKey
-	}
-	return dst
-}
-
-func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream) {
+func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream, ports map[string]bool) {
 	locPrefix, locMod := parseLocationHeader(locStmt.Args[1:])
 	if locPrefix == "" || locStmt.Block == nil {
-		res.addItem(locStmt.File, locStmt.Line, locStmt.Args, NginxStatusManualReview, "", "malformed location block")
+		auditManualSubtree(res, locStmt, "malformed location block", "child directive inside malformed location block")
 		return
 	}
 	if strings.HasPrefix(locPrefix, "@") {
-		res.addItem(locStmt.File, locStmt.Line, locStmt.Args, NginxStatusManualReview, "",
-			fmt.Sprintf("named internal location %q has no zerven equivalent", locPrefix))
+		auditManualSubtree(res, locStmt,
+			fmt.Sprintf("named internal location %q has no zerven equivalent", locPrefix),
+			fmt.Sprintf("child directive inside named location %q requires manual migration", locPrefix))
 		return
 	}
 	if locMod == "~" || locMod == "~*" {
-		res.addItem(locStmt.File, locStmt.Line, locStmt.Args, NginxStatusManualReview, "",
-			fmt.Sprintf("regex location %q (%s) cannot be translated safely without human review (zerven matches prefix locations + RE2 rewrites)", locPrefix, locMod))
+		auditManualSubtree(res, locStmt,
+			fmt.Sprintf("regex location %q (%s) cannot be translated safely without human review (zerven matches prefix locations + RE2 rewrites)", locPrefix, locMod),
+			fmt.Sprintf("child directive inside regex location %q requires manual migration", locPrefix))
 		return
 	}
+	if locMod == "=" {
+		res.addItem(locStmt.File, locStmt.Line, locStmt.Args, NginxStatusConvertedWithDiff, locPrefix,
+			"NGINX exact-match ('location =') evaluated inside prefix/rewrite model — verify route precedence if prefixes overlap")
+	} else {
+		res.addItem(locStmt.File, locStmt.Line, locStmt.Args, NginxStatusConverted, locPrefix, "parsed prefix location block")
+	}
 	for _, lst := range locStmt.Block {
-		auditCommonDirective(res, lst, cfg, locPrefix, upstreams)
+		if len(lst.Args) == 0 {
+			continue
+		}
+		if lst.Args[0] == "location" {
+			auditLocationBlock(res, lst, cfg, upstreams, ports)
+			continue
+		}
+		auditCommonDirective(res, lst, cfg, locPrefix, upstreams, ports)
 	}
 }
 
-func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream) {
+func parseListenHostPort(args []string) (host, port string) {
+	if len(args) == 0 {
+		return "", ""
+	}
+	first := strings.TrimSpace(args[0])
+	if strings.HasPrefix(first, "unix:") {
+		return first, ""
+	}
+	if strings.HasPrefix(first, "[") {
+		if h, p, err := net.SplitHostPort(first); err == nil {
+			return "[" + h + "]", p
+		}
+		return first, ""
+	}
+	if strings.Contains(first, ":") {
+		if h, p, err := net.SplitHostPort(first); err == nil {
+			return h, p
+		}
+	}
+	if _, err := strconv.Atoi(first); err == nil {
+		return "*", first
+	}
+	return first, ""
+}
+
+func auditListenDirective(res *NginxImportResult, st nginxStmt, ports map[string]bool) {
+	if len(st.Args) < 2 {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed listen directive")
+		return
+	}
+	if strings.HasPrefix(st.Args[1], "unix:") {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("Unix domain socket listener %q is not supported by zerven TCP listener", st.Args[1]))
+		return
+	}
+	hasDefaultServer := false
+	for _, a := range st.Args[1:] {
+		if a == "quic" || strings.Contains(a, "http3") {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "HTTP/3 QUIC listener is not supported in Go stdlib net/http (HTTP/1.1 & HTTP/2 only)")
+			return
+		}
+		if a == "proxy_protocol" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "PROXY protocol listener framing is not supported by zerven")
+			return
+		}
+		if a == "default_server" || a == "default" {
+			hasDefaultServer = true
+		}
+	}
+	host, port := parseListenHostPort(st.Args[1:])
+	if port != "" && ports != nil {
+		ports[port] = true
+	}
+	nonWildcardHost := host != "" && host != "*" && host != "0.0.0.0" && host != "::" && host != "[::]"
+	if nonWildcardHost {
+		targetAddr := st.Args[1]
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("-addr %s", targetAddr),
+			fmt.Sprintf("interface-specific bind address %q is not stored in zerven.json — pass '-addr %s' (or systemd ExecStart -addr) to preserve bind scope", host, targetAddr))
+		return
+	}
+	if hasDefaultServer {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf(":%s", port),
+			"default_server catch-all semantics differ: when named 'sites' are configured without a top-level root/proxy, zerven returns 421 Misdirected Request for unknown Host headers")
+		return
+	}
+	target := "-addr/-port"
+	if port != "" {
+		target = ":" + port
+	}
+	res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, target,
+		fmt.Sprintf("listener port (%s) is selected via '-addr %s' or systemd ExecStart rather than zerven.json", target, target))
+}
+
+func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream, ports map[string]bool) {
 	if len(st.Args) == 0 {
 		return
 	}
 	name := st.Args[0]
 
-	// Flag any scripting / Lua / OpenResty / njs / Perl / FastCGI / proxy_cache families immediately!
-	if strings.Contains(name, "_by_lua") || strings.HasPrefix(name, "lua_") || strings.HasPrefix(name, "js_") || strings.HasPrefix(name, "perl") {
-		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			fmt.Sprintf("embedded scripting directive %q (Lua/njs/Perl) cannot be translated declaratively", name))
+	if name == "if" {
+		auditManualSubtree(res, st,
+			"NGINX 'if (...)' conditional block has subtle side effects and no declarative zerven equivalent — translate intent manually",
+			"directive inside NGINX 'if (...)' block requires manual migration")
 		return
 	}
+	if strings.Contains(name, "_by_lua") || strings.HasPrefix(name, "lua_") || strings.HasPrefix(name, "js_") || strings.HasPrefix(name, "perl") {
+		auditManualSubtree(res, st,
+			fmt.Sprintf("embedded scripting directive %q (Lua/njs/Perl) cannot be translated declaratively", name),
+			"directive inside embedded scripting block")
+		return
+	}
+	if st.Block != nil {
+		auditManualSubtree(res, st,
+			fmt.Sprintf("unrecognized block directive %q — flagged so no nested behaviour is silently dropped", name),
+			fmt.Sprintf("child directive inside unrecognized block %q", name))
+		return
+	}
+
 	if strings.HasPrefix(name, "fastcgi_") || strings.HasPrefix(name, "uwsgi_") || strings.HasPrefix(name, "scgi_") || strings.HasPrefix(name, "grpc_") {
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
 			fmt.Sprintf("%q requires an HTTP upstream adapter (zerven proxies HTTP/1.1, HTTP/2, WebSocket & SSE, not FastCGI/uWSGI/gRPC)", name))
@@ -803,13 +1224,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 
 	switch name {
 	case "listen":
-		for _, a := range st.Args[1:] {
-			if strings.Contains(a, "quic") || strings.Contains(a, "http3") {
-				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "HTTP/3 QUIC listener is not supported in Go stdlib net/http (HTTP/1.1 & HTTP/2 only)")
-				return
-			}
-		}
-		res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "listener address/port is passed via '-port' / '-addr' or systemd ExecStart")
+		auditListenDirective(res, st, ports)
 
 	case "root":
 		if cfg != nil && len(st.Args) >= 2 && (locPrefix == "/" || cfg.Root == "") {
@@ -851,21 +1266,21 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		if cfg != nil && len(st.Args) >= 2 && st.Args[1] == "off" {
 			f := false
 			cfg.Gzip = &f
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "gzip=false", "disabled response compression")
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "gzip=false", "disabled response compression for site")
 		} else {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip=true",
 				"zerven enables pooled gzip + .br/.zst/.gz sidecar serving by default")
 		}
 
 	case "gzip_types", "gzip_min_length", "gzip_vary", "gzip_proxied", "gzip_comp_level":
-		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip=true",
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip",
 			"zerven uses built-in compressible MIME types (>= 1 KB) and pre-compressed sidecars")
 
 	case "ssl_certificate":
 		if cfg != nil && len(st.Args) >= 2 {
 			cfg.TLSCert = st.Args[1]
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-cert=%q", cfg.TLSCert),
-				"zerven auto-reloads renewed PEM files on disk mtime change without Certbot reload hooks")
+				"zerven reloads renewed PEM files on mtime/size change (or via systemd LoadCredential + reload when keys are root-only)")
 		} else {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed ssl_certificate directive")
 		}
@@ -874,14 +1289,14 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		if cfg != nil && len(st.Args) >= 2 {
 			cfg.TLSKey = st.Args[1]
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-key=%q", cfg.TLSKey),
-				"paired TLS private key (auto-reloaded on renewal)")
+				"paired TLS private key (use 'zerven service -config ...' for LoadCredential access to 0600 root-owned Certbot keys)")
 		} else {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed ssl_certificate_key directive")
 		}
 
 	case "ssl_protocols", "ssl_prefer_server_ciphers", "ssl_session_cache", "ssl_session_timeout", "ssl_session_tickets", "ssl_ciphers", "ssl_dhparam":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "TLS 1.2/1.3",
-			"Go crypto/tls enforces modern ECDHE TLS 1.2 & TLS 1.3 cipher suites automatically; custom OpenSSL cipher strings/DH params are not used")
+			"policy difference: Go crypto/tls enforces modern ECDHE TLS 1.2 & TLS 1.3 cipher suites automatically and ignores custom OpenSSL cipher strings/DH params; verify if strict cipher pinning is required")
 
 	case "ssl_stapling", "ssl_stapling_verify", "ssl_trusted_certificate":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
@@ -911,7 +1326,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 					cfg.Burst = b
 				}
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("burst=%d", b),
-					"mapped burst allowance to site-wide per-IP token bucket (nodelay/delay queue semantics differ from NGINX)")
+					"mapped burst allowance to site-wide per-IP token bucket (nodelay/delay queue & per-location zone semantics differ from NGINX)")
 				return
 			}
 		}
@@ -971,8 +1386,8 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 
 	case "proxy_set_header":
 		if len(st.Args) >= 2 && isBuiltinProxyHeader(st.Args[1]) {
-			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
-				fmt.Sprintf("zerven sets %s automatically (spoofing-safe X-Forwarded-* & upstream Host/SNI alignment)", st.Args[1]))
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, st.Args[1],
+				fmt.Sprintf("zerven sets %s automatically (outbound Host aligns to upstream target while client Host is preserved in X-Forwarded-Host, and X-Real-IP / X-Forwarded-For are set safely)", st.Args[1]))
 		} else {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
 				"custom upstream header injection has no zerven.json equivalent — verify if backend requires this header")
@@ -980,7 +1395,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 
 	case "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "",
-			"zerven uses built-in dial failover & clears write deadlines on long-lived WebSocket/SSE streams; verify custom timeout needs")
+			"zerven uses 5s dial timeout & clears write deadlines on proxied streams; verify if custom upstream read/write timeout enforcement is required")
 
 	case "add_header", "expires":
 		joined := strings.ToLower(strings.Join(st.Args[1:], " "))
@@ -992,7 +1407,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		}
 		if name == "add_header" && len(st.Args) >= 2 && isBuiltinSecurityHeader(st.Args[1]) {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, st.Args[1],
-				"zerven emits this security header automatically; spot-check exact header value if customized")
+				"zerven emits baseline security headers automatically; spot-check exact header value if customized")
 			return
 		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
@@ -1008,7 +1423,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		}
 
 	case "error_log", "log_not_found":
-		res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "errors and 404 status codes are recorded on stderr access logs")
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "stderr", "errors and 404 status codes are recorded on stderr access logs")
 
 	case "auth_basic", "auth_basic_user_file":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "basic-auth",
@@ -1018,13 +1433,19 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
 			fmt.Sprintf("access-control directive %q is NOT translated — enforce IP/subrequest auth at your firewall or upstream API before switching", name))
 
-	case "if":
-		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			"NGINX 'if (...)' conditional block has subtle side effects and no declarative zerven equivalent — translate intent manually")
-
 	case "client_max_body_size":
+		if cfg != nil && len(st.Args) >= 2 {
+			if nBytes, ok := parseNginxByteSize(st.Args[1]); ok {
+				if nBytes > cfg.MaxBodyBytes {
+					cfg.MaxBodyBytes = nBytes
+				}
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("max-body-bytes=%d", nBytes),
+					"enforced request body size cap on reverse-proxied requests")
+				return
+			}
+		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			"request body size cap is not enforced by zerven's streaming reverse proxy — enforce body limits in your upstream API or edge ingress")
+			"could not parse client_max_body_size — configure 'max-body-bytes' manually")
 
 	case "error_page":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
@@ -1037,6 +1458,36 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
 			fmt.Sprintf("unrecognized NGINX directive %q — flagged by default so no behaviour is silently dropped", name))
 	}
+}
+
+func parseNginxByteSize(raw string) (int64, bool) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return 0, false
+	}
+	if s == "0" {
+		return 0, true
+	}
+	mult := int64(1)
+	switch s[len(s)-1] {
+	case 'k':
+		mult = 1024
+		s = s[:len(s)-1]
+	case 'm':
+		mult = 1024 * 1024
+		s = s[:len(s)-1]
+	case 'g':
+		mult = 1024 * 1024 * 1024
+		s = s[:len(s)-1]
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	if n > 0 && mult > (1<<62)/n {
+		return 0, false
+	}
+	return n * mult, true
 }
 
 func isBuiltinProxyHeader(hdr string) bool {

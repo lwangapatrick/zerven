@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"net"
 	"net/http"
@@ -10,22 +11,87 @@ import (
 	"time"
 )
 
+const maxRateLimitBuckets = 65536
+
 type ipBucket struct {
 	tokens   float64
 	lastSeen time.Time
 }
 
-// RateLimiter implements a pure-Go per-IP token-bucket rate limiter with automatic stale-IP eviction.
-type RateLimiter struct {
-	rate       float64
-	burst      float64
-	trustProxy bool
-	mu         sync.Mutex
-	buckets    map[string]*ipBucket
-	stopCh     chan struct{}
+// ParseTrustedProxyNets parses a list of CIDR ranges or individual IP addresses
+// (such as `127.0.0.1`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`) that are permitted
+// to supply `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`, and `X-Forwarded-Host`.
+func ParseTrustedProxyNets(specs []string) ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	for _, raw := range specs {
+		for _, tok := range strings.Split(raw, ",") {
+			s := strings.TrimSpace(tok)
+			if s == "" {
+				continue
+			}
+			if strings.Contains(s, "/") {
+				_, ipNet, err := net.ParseCIDR(s)
+				if err != nil {
+					return nil, fmt.Errorf("invalid trusted-proxies CIDR %q: %w", s, err)
+				}
+				nets = append(nets, ipNet)
+				continue
+			}
+			ip := net.ParseIP(s)
+			if ip == nil {
+				return nil, fmt.Errorf("invalid trusted-proxies IP or CIDR %q", s)
+			}
+			bits := 128
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+				bits = 32
+			}
+			nets = append(nets, &net.IPNet{
+				IP:   ip,
+				Mask: net.CIDRMask(bits, bits),
+			})
+		}
+	}
+	return nets, nil
 }
 
-func NewRateLimiter(ratePerSec float64, burst int, trustProxy bool) *RateLimiter {
+func peerHostFromRemoteAddr(remoteAddr string) string {
+	ra := strings.TrimSpace(remoteAddr)
+	if host, _, err := net.SplitHostPort(ra); err == nil && host != "" {
+		return host
+	}
+	return strings.Trim(ra, "[]")
+}
+
+func isTrustedProxyPeer(remoteAddr string, trustAll bool, nets []*net.IPNet) bool {
+	if len(nets) > 0 {
+		ip := net.ParseIP(peerHostFromRemoteAddr(remoteAddr))
+		if ip == nil {
+			return false
+		}
+		for _, n := range nets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	return trustAll
+}
+
+// RateLimiter implements a pure-Go per-IP token-bucket rate limiter with a hard
+// state cap (`maxRateLimitBuckets`) and automatic stale-IP eviction.
+type RateLimiter struct {
+	rate        float64
+	burst       float64
+	trustProxy  bool
+	trustedNets []*net.IPNet
+	mu          sync.Mutex
+	buckets     map[string]*ipBucket
+	stopCh      chan struct{}
+}
+
+func NewRateLimiter(ratePerSec float64, burst int, trustProxy bool, trustedNets ...*net.IPNet) *RateLimiter {
 	if ratePerSec <= 0 {
 		return nil
 	}
@@ -36,11 +102,12 @@ func NewRateLimiter(ratePerSec float64, burst int, trustProxy bool) *RateLimiter
 		}
 	}
 	rl := &RateLimiter{
-		rate:       ratePerSec,
-		burst:      float64(burst),
-		trustProxy: trustProxy,
-		buckets:    make(map[string]*ipBucket),
-		stopCh:     make(chan struct{}),
+		rate:        ratePerSec,
+		burst:       float64(burst),
+		trustProxy:  trustProxy,
+		trustedNets: trustedNets,
+		buckets:     make(map[string]*ipBucket),
+		stopCh:      make(chan struct{}),
 	}
 	go rl.cleanupLoop()
 	return rl
@@ -77,9 +144,22 @@ func (rl *RateLimiter) cleanupLoop() {
 }
 
 func (rl *RateLimiter) clientIP(r *http.Request) string {
-	if rl.trustProxy {
+	if isTrustedProxyPeer(r.RemoteAddr, rl.trustProxy, rl.trustedNets) {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			// Walk rightmost-untrusted when CIDRs are configured so client-prepended spoofed XFF hops are ignored.
+			parts := strings.Split(xff, ",")
+			if len(rl.trustedNets) > 0 {
+				for i := len(parts) - 1; i >= 0; i-- {
+					hop := strings.TrimSpace(parts[i])
+					if hop == "" {
+						continue
+					}
+					if !isTrustedProxyPeer(hop, false, rl.trustedNets) {
+						return hop
+					}
+				}
+			}
+			first := strings.TrimSpace(parts[0])
 			if first != "" {
 				return first
 			}
@@ -88,10 +168,7 @@ func (rl *RateLimiter) clientIP(r *http.Request) string {
 			return xri
 		}
 	}
-	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return peerHostFromRemoteAddr(r.RemoteAddr)
 }
 
 // Allow consumes 1 token for the caller IP, returning (allowed, remainingTokens, retryAfterSeconds).
@@ -107,6 +184,26 @@ func (rl *RateLimiter) Allow(r *http.Request) (bool, int, int) {
 
 	b, exists := rl.buckets[ip]
 	if !exists {
+		if len(rl.buckets) >= maxRateLimitBuckets {
+			var oldestKey string
+			var oldestTime time.Time
+			evicted := 0
+			for k, v := range rl.buckets {
+				if now.Sub(v.lastSeen) > 30*time.Second {
+					delete(rl.buckets, k)
+					evicted++
+					if evicted >= 256 {
+						break
+					}
+				} else if oldestKey == "" || v.lastSeen.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.lastSeen
+				}
+			}
+			if len(rl.buckets) >= maxRateLimitBuckets && oldestKey != "" {
+				delete(rl.buckets, oldestKey)
+			}
+		}
 		b = &ipBucket{
 			tokens:   rl.burst - 1,
 			lastSeen: now,

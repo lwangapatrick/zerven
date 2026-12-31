@@ -1,18 +1,24 @@
 # Migrating From Standalone NGINX to `zerven` (VMs, Bare-Metal & Containers)
 
-`zerven` replaces **standalone NGINX** for static sites, Single-Page Applications (SPAs), and multi-domain `/api/` reverse-proxy gateways—collapsing 45+ lines of fragile `nginx.conf` directives into a single `3.4 MB` zero-dependency binary and ~10 lines of `zerven.json`.
+`zerven` replaces **standalone NGINX** for static sites, Single-Page Applications (SPAs), and multi-domain `/api/` reverse-proxy gateways—collapsing typical `nginx.conf` virtual-host files into a single zero-dependency static binary and a declarative `zerven.json`.
 
-### 10-Second Automated Conversion & Zero-Silent-Drop Audit (`zerven from-nginx`)
+### Automated Conversion & 4-State Directive Audit (`zerven from-nginx`)
 
-`zerven from-nginx` accounts for **every directive** in your NGINX configuration across four explicit states—**`CONVERTED`**, **`CONVERTED WITH DIFFERENCE`**, **`MANUAL REVIEW`**, and **`NOT APPLICABLE`**—and verifies the four counts add up to `100%` of directives found so nothing is ever silently dropped:
+`zerven from-nginx` parses your NGINX AST (including nested `include` files such as `sites-enabled/*`, `proxy_params`, and Certbot's `options-ssl-nginx.conf`) and classifies each parsed block header and directive into four explicit states—**`CONVERTED`**, **`CONVERTED WITH DIFFERENCE`**, **`MANUAL REVIEW`**, and **`NOT APPLICABLE`**—comparing the four bucket totals against an independent AST node count:
 
 ```bash
-# Audit & generate zerven.json (pass -strict in CI to fail with exit code 2 if any MANUAL REVIEW items exist)
-zerven from-nginx -strict -out /etc/zerven/zerven.json /etc/nginx/sites-enabled/*.conf
-zerven validate -config /etc/zerven/zerven.json
+# Audit & generate zerven.json (-strict exits with code 2 and writes no file if any MANUAL REVIEW items exist)
+zerven from-nginx -strict -out /etc/zerven/zerven.json /etc/nginx/nginx.conf
+sudo zerven validate -config /etc/zerven/zerven.json
 ```
 
-**Flagged for `MANUAL REVIEW` (never silently ignored):** dynamic modules (`load_module`), embedded scripting (`lua_*`, `js_*`, `perl`), `if` / `map` / `geo` control flow, access-control & auth rules (`auth_basic` → use `zerven hash-password` + `"basic-auth"`, `auth_request`, `allow`/`deny`, mTLS), response disk caching (`proxy_cache*`), FastCGI/uWSGI/gRPC (`fastcgi_pass`), sticky upstream sessions (`ip_hash`, `sticky`), custom response/upstream headers, and any unrecognized NGINX directive.
+> **What `0 manual-review items` means:** It means no unhandled directives were encountered under the auditor's rules. Always inspect **`CONVERTED WITH DIFFERENCE`** notes (such as single-port listener selection, omitted port-80→HTTPS redirect stubs, `stderr` log destination, Go stdlib TLS 1.2/1.3 cipher defaults, and outbound upstream `Host` alignment) before cutting over live traffic.
+
+**Flagged for `MANUAL REVIEW`:** dynamic modules (`load_module`), embedded scripting (`lua_*`, `*_by_lua_block`, `js_*`, `perl`), `if` / `map` / `geo` / `split_clients` control flow, regex (`~`, `~*`) and `@named` locations, Unix-socket or multi-port listeners, duplicate active `server_name` blocks, access-control & auth rules (`auth_basic` → migrate via `zerven hash-password` + `"basic-auth"`, `auth_request`, `allow`/`deny`, mTLS), response disk caching (`proxy_cache*`), FastCGI/uWSGI/gRPC (`fastcgi_pass`), sticky upstream sessions (`ip_hash`, `sticky`), custom response/upstream headers, and any unrecognized NGINX directive.
+
+### Middleware & Custom Logic Boundary
+
+Common middleware (rate limiting, 600k-iteration PBKDF2 Basic Auth, regex rewrites, request-body caps, CORS, security headers, and compression) is built in and configured declaratively. Custom logic runs in your own upstream process over HTTP. `zerven` does not load plugins or run scripts inside the server; if you need Lua-level programmability inside the server, stay on NGINX or OpenResty.
 
 ---
 
@@ -34,11 +40,11 @@ server {
 
     ssl_certificate     /etc/letsencrypt/live/app.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/app.example.com/privkey.pem;
+    client_max_body_size 10m;
 
     root /var/www/app/dist;
     index index.html;
 
-    # Easy to forget: without this, missing /assets/*.js chunks return 200 HTML!
     location /assets/ {
         add_header Cache-Control "public, max-age=31536000, immutable";
         try_files $uri =404;
@@ -48,15 +54,13 @@ server {
         try_files $uri $uri/ /index.html;
     }
 
-    # Trailing-slash proxy_pass + WebSocket upgrade + unbuffered SSE boilerplate
     location /api/ {
         limit_req zone=api_limit burst=60 nodelay;
         proxy_pass http://backend_pool/;
+        include proxy_params;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
     }
 }
@@ -70,17 +74,19 @@ server {
 }
 ```
 
-### After: Equivalent `/etc/zerven/zerven.json`
+### After: Generated `/etc/zerven/zerven.json`
 ```json
 {
   "log-format": "json",
   "rate": 30,
   "burst": 60,
+  "max-body-bytes": 10485760,
   "lb-strategy": "least-conn",
   "sites": {
     "app.example.com": {
       "root": "/var/www/app/dist",
       "spa": true,
+      "immutable": ["/assets/"],
       "tls-cert": "/etc/letsencrypt/live/app.example.com/fullchain.pem",
       "tls-key": "/etc/letsencrypt/live/app.example.com/privkey.pem",
       "proxy": ["strip:/api/=http://127.0.0.1:8001,http://127.0.0.1:8002"]
@@ -94,28 +100,30 @@ server {
 }
 ```
 
-### What `zerven` Gives You Automatically (Zero Extra Boilerplate)
-- **Automatic Certbot TLS Renewal:** `zerven` checks `-tls-cert` / `-tls-key` file modification times and hot-swaps renewed Let's Encrypt PEM files in RAM with **zero downtime and zero Certbot post-renewal hooks**.
-- **WebSockets (`101`) & Unbuffered SSE Out of the Box:** No manual `Upgrade` or `proxy_buffering off` headers required.
-- **Chunk-Safe `-spa` Routing:** Missing `/assets/*.js`, `/favicon.ico`, or `/sw.js` files return strict `404` instead of `200 OK` HTML.
-- **Pre-Compressed `.br` / `.zst` / `.gz` Sidecars:** Run `zerven -precompress /var/www/app/dist` during deploy for zero-CPU static serving without compiling `ngx_brotli`.
-
 ---
 
-## 2. Linux VM Deployment & Zero-Downtime Reload (`systemd`)
+## 2. Linux VM Deployment, Certbot Keys & `SIGHUP` Reload (`systemd`)
+
+Certbot creates `/etc/letsencrypt/live/<domain>/privkey.pem` as `0600 root:root` inside `0700` directories. When you generate a `systemd` unit with `zerven service -config /etc/zerven/zerven.json`, `zerven` automatically emits `systemd` **`LoadCredential=`** directives for every configured `tls-cert` and `tls-key` so PID 1 securely hands the PEM credentials to the unprivileged `DynamicUser=yes` service in RAM without running `zerven` as `root` or weakening `/etc/letsencrypt` permissions:
 
 ```bash
-# 1. Pre-flight check your configuration (equivalent to 'nginx -t')
-zerven validate -config /etc/zerven/zerven.json
+# 1. Pre-flight check your configuration (use sudo when validating root-owned Certbot keys)
+sudo zerven validate -config /etc/zerven/zerven.json
 
-# 2. Generate & install a hardened non-root systemd unit (binds :443 via CAP_NET_BIND_SERVICE)
+# 2. Generate & install hardened non-root systemd unit (DynamicUser=yes + CAP_NET_BIND_SERVICE + LoadCredential=)
 sudo zerven service -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd/system/zerven.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now zerven
 
-# 3. Zero-downtime configuration reload via SIGHUP (validates before swapping!)
-zerven validate -config /etc/zerven/zerven.json && sudo systemctl reload zerven
+# 3. Reload routes / virtual hosts via SIGHUP (in-flight requests drain before old workers close)
+sudo zerven validate -config /etc/zerven/zerven.json && sudo systemctl reload zerven
+
+# 4. Certbot renewal hook when using systemd LoadCredential= (so PID 1 refreshes credentials):
+printf '#!/bin/sh\nsystemctl restart zerven\n' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/zerven.sh >/dev/null
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/zerven.sh
 ```
+
+*(Alternative: if the service user has direct read permission on the PEM files via `ssl-cert` group / POSIX ACLs instead of `LoadCredential=`, `zerven` detects file `mtime`/size changes directly and hot-swaps renewed certificates on the next TLS handshake without a restart.)*
 
 ---
 
@@ -128,9 +136,7 @@ zerven validate -config /etc/zerven/zerven.json && sudo systemctl reload zerven
 | `try_files $uri /index.html;` | `"spa": true` (or `-spa`) |
 | `proxy_pass http://127.0.0.1:8000/;` *(strip prefix)* | `"proxy": ["strip:/api/=http://127.0.0.1:8000"]` |
 | `proxy_pass http://127.0.0.1:8000;` *(keep prefix)* | `"proxy": ["/api/=http://127.0.0.1:8000"]` |
+| `client_max_body_size 10m;` | `"max-body-bytes": 10485760` (or `-max-body-bytes`) |
+| `set_real_ip_from 10.0.0.0/8;` | `"trusted-proxies": ["10.0.0.0/8"]` (or `-trusted-proxies`) |
 | `autoindex on;` | `"list": true` (or `-list`) |
 | `rewrite ^/old/(.*)$ /new/$1 permanent;` | `"rewrite": ["^/old/(.*)$=/new/$1:301"]` |
-
----
-
-**Prepared by: Lwanga Nyambare**

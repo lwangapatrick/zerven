@@ -66,7 +66,3 @@ BenchmarkRateLimiterParallel-12           	 6855712	       176.9 ns/op	       0 
 # Full 3-container comparison (zerven FROM scratch vs nginx:alpine vs caddy:alpine)
 ./benchmarks/shootout.sh --compare-docker
 ```
-
----
-
-**Prepared by: Lwanga Nyambare**

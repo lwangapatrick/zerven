@@ -33,12 +33,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const (
-	version           = "1.7.1"
+	version           = "1.8.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -117,6 +118,8 @@ type Config struct {
 	RatePerSec        float64
 	RateBurst         int
 	TrustProxy        bool
+	TrustedProxies    []string
+	MaxBodyBytes      int64
 	EnvPrefix         string
 	EnvGlobal         string
 	Environ           []string
@@ -132,6 +135,7 @@ type Config struct {
 
 type ServerRuntime struct {
 	Handler  http.Handler
+	inflight atomic.Int64
 	limiter  *RateLimiter
 	pools    []*UpstreamPool
 	watcher  *FileWatcher
@@ -543,12 +547,23 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		}
 	}
 
+	if cfg.MaxBodyBytes < 0 {
+		return nil, fmt.Errorf("invalid max-body-bytes %d (must be >= 0)", cfg.MaxBodyBytes)
+	}
+	trustedNets, err := ParseTrustedProxyNets(cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+
 	rewrites, err := ParseRewriteRules(cfg.RewriteSpecs)
 	if err != nil {
 		return nil, err
 	}
 
-	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy, cfg.ProxyStrip)
+	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy, cfg.ProxyStrip, func(up *UpstreamPool) {
+		up.TrustedNets = trustedNets
+		up.MaxBodyBytes = cfg.MaxBodyBytes
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -561,7 +576,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		return nil, err
 	}
 
-	limiter := NewRateLimiter(cfg.RatePerSec, cfg.RateBurst, cfg.TrustProxy)
+	limiter := NewRateLimiter(cfg.RatePerSec, cfg.RateBurst, cfg.TrustProxy, trustedNets...)
 
 	var envJSAsset *InMemoryAsset
 	var envIndexAsset *InMemoryAsset
@@ -717,7 +732,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			return
 		}
 
-		if cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") || !hasStaticRoot {
+		if (cfg.SPAMode && (cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/"))) || !hasStaticRoot {
 			writeNotFound(w, r, cfg.EnableCORS)
 			return
 		}
@@ -915,6 +930,8 @@ func reorderArgsForStdlibFlag(args []string) []string {
 		"-hash-password": true, "--hash-password": true,
 		"-rate": true, "--rate": true,
 		"-burst": true, "--burst": true,
+		"-trusted-proxies": true, "--trusted-proxies": true,
+		"-max-body-bytes": true, "--max-body-bytes": true,
 		"-precompress": true, "--precompress": true,
 		"-probe": true, "--probe": true,
 		"-init": true, "--init": true,
@@ -950,6 +967,7 @@ func main() {
 	var proxyFlags multiFlag
 	var rewriteFlags multiFlag
 	var basicAuthFlags multiFlag
+	var trustedProxyFlags multiFlag
 
 	configFlag := flag.String("config", "", "Read server settings from a JSON file (explicit flags take precedence)")
 	rootFlag := flag.String("root", ".", "Directory to serve (or pass as first positional argument)")
@@ -974,7 +992,9 @@ func main() {
 
 	rateFlag := flag.Float64("rate", 0, "Per-IP steady rate limit in requests/sec (0 = disabled)")
 	burstFlag := flag.Int("burst", 0, "Per-IP token-bucket burst allowance (defaults to ceil(-rate))")
-	trustProxyFlag := flag.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers for per-IP rate limiting")
+	trustProxyFlag := flag.Bool("trust-proxy", false, "Trust X-Forwarded-* headers from all peers (prefer -trusted-proxies outside isolated pods)")
+	flag.Var(&trustedProxyFlags, "trusted-proxies", "Comma-separated CIDR(s) or IP(s) allowed to supply X-Forwarded-* / X-Real-IP headers")
+	maxBodyBytesFlag := flag.Int64("max-body-bytes", 0, "Maximum proxied request body size in bytes (0 = unlimited streaming)")
 
 	envPrefixFlag := flag.String("env-prefix", "", "Comma-separated env var prefixes to inject in-memory into index.html & /__env.js (e.g. PUBLIC_)")
 	envGlobalFlag := flag.String("env-global", "__ENV__", "Window global variable name for runtime env injection (window.<name>)")
@@ -992,7 +1012,7 @@ func main() {
 	serviceFlag := flag.Bool("service", false, "Print a hardened non-root Linux systemd unit file and exit (or run: zerven service)")
 	fromNginxFlag := flag.Bool("from-nginx", false, "Audit & convert nginx.conf file(s) into zerven.json (or run: zerven from-nginx)")
 	strictFlag := flag.Bool("strict", false, "Exit with code 2 from 'zerven from-nginx' when manual-review items exist (CI gate)")
-	hashPasswordFlag := flag.String("hash-password", "", "Generate PBKDF2-SHA256 basic-auth hash for username (reads ZERVEN_PASSWORD, user:pass, or stdin)")
+	hashPasswordFlag := flag.String("hash-password", "", "Generate PBKDF2-SHA256 (600k iter) basic-auth hash for username (reads stdin or ZERVEN_PASSWORD)")
 	outFlag := flag.String("out", "", "Optional output file path for 'zerven service' or 'zerven from-nginx'")
 	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2; auto-reloads on renewal)")
 	tlsKeyFlag := flag.String("tls-key", "", "Path to TLS private key PEM (auto-reloads on renewal)")
@@ -1034,13 +1054,12 @@ func main() {
 	}
 
 	if *hashPasswordFlag != "" {
-		spec := strings.TrimSpace(*hashPasswordFlag)
-		userPart := spec
+		userPart := strings.TrimSpace(*hashPasswordFlag)
+		if strings.Contains(userPart, ":") {
+			log.Fatalf("hash-password failed: passing 'user:password' on the command line is not permitted (exposes secrets in process list/history); pass only <username> and provide password via stdin prompt or ZERVEN_PASSWORD")
+		}
 		passPart := os.Getenv("ZERVEN_PASSWORD")
-		if colon := strings.IndexByte(spec, ':'); colon > 0 {
-			userPart = spec[:colon]
-			passPart = spec[colon+1:]
-		} else if passPart == "" {
+		if passPart == "" {
 			fmt.Fprintf(os.Stderr, "Enter password for %q: ", userPart)
 			sc := bufio.NewScanner(os.Stdin)
 			if sc.Scan() {
@@ -1065,6 +1084,10 @@ func main() {
 			log.Fatalf("from-nginx failed: %v", err)
 		}
 		res.WriteReport(os.Stderr)
+		if *strictFlag && res.ManualReviewCount > 0 {
+			fmt.Fprintf(os.Stderr, "  ! strict mode failed (%d manual-review item(s)); no output file written\n", res.ManualReviewCount)
+			os.Exit(2)
+		}
 		if strings.TrimSpace(*outFlag) != "" {
 			if err := os.WriteFile(*outFlag, res.JSONBytes, 0o644); err != nil {
 				log.Fatalf("write %q: %v", *outFlag, err)
@@ -1072,9 +1095,6 @@ func main() {
 			fmt.Fprintf(os.Stderr, "  + wrote %s (run: zerven validate -config %s)\n", *outFlag, *outFlag)
 		} else {
 			_, _ = os.Stdout.Write(res.JSONBytes)
-		}
-		if *strictFlag && res.ManualReviewCount > 0 {
-			os.Exit(2)
 		}
 		return
 	}
@@ -1144,24 +1164,6 @@ func main() {
 
 	listenAddr := resolveListenAddr(*addrFlag, *portFlag)
 
-	if *serviceFlag {
-		exePath, _ := os.Executable()
-		unit := GenerateSystemdUnit(ServiceOptions{
-			BinaryPath: exePath,
-			ConfigPath: *configFlag,
-			ListenAddr: listenAddr,
-		})
-		if strings.TrimSpace(*outFlag) != "" {
-			if err := os.WriteFile(*outFlag, []byte(unit), 0o644); err != nil {
-				log.Fatalf("write systemd unit %q: %v", *outFlag, err)
-			}
-			fmt.Printf("zerven service: wrote hardened systemd unit to %s\n", *outFlag)
-			return
-		}
-		fmt.Print(unit)
-		return
-	}
-
 	var immPrefixes []string
 	for _, p := range strings.Split(*immutableFlag, ",") {
 		if p = strings.TrimSpace(p); p != "" {
@@ -1188,6 +1190,8 @@ func main() {
 			RatePerSec:        *rateFlag,
 			RateBurst:         *burstFlag,
 			TrustProxy:        *trustProxyFlag,
+			TrustedProxies:    trustedProxyFlags,
+			MaxBodyBytes:      *maxBodyBytesFlag,
 			EnvPrefix:         *envPrefixFlag,
 			EnvGlobal:         *envGlobalFlag,
 			DebugHeaders:      *debugHeadersFlag,
@@ -1203,6 +1207,30 @@ func main() {
 			}
 		}
 		return c, nil
+	}
+
+	if *serviceFlag {
+		exePath, _ := os.Executable()
+		var tlsFiles, rootDirs []string
+		if svcCfg, svcErr := buildConfigFromFlagsAndFile(); svcErr == nil {
+			tlsFiles, rootDirs = collectConfigTLSAndRootPaths(svcCfg)
+		}
+		unit := GenerateSystemdUnit(ServiceOptions{
+			BinaryPath: exePath,
+			ConfigPath: *configFlag,
+			ListenAddr: listenAddr,
+			TLSFiles:   tlsFiles,
+			RootDirs:   rootDirs,
+		})
+		if strings.TrimSpace(*outFlag) != "" {
+			if err := os.WriteFile(*outFlag, []byte(unit), 0o644); err != nil {
+				log.Fatalf("write systemd unit %q: %v", *outFlag, err)
+			}
+			fmt.Printf("zerven service: wrote hardened systemd unit to %s\n", *outFlag)
+			return
+		}
+		fmt.Print(unit)
+		return
 	}
 
 	cfg, err := buildConfigFromFlagsAndFile()

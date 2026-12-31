@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,7 +17,7 @@ import (
 )
 
 const (
-	pbkdf2Iterations    = 100_000
+	pbkdf2Iterations    = 600_000
 	pbkdf2KeyLen        = 32
 	pbkdf2Prefix        = "$pbkdf2-sha256$"
 	authCacheMaxEntries = 1024
@@ -56,9 +57,10 @@ func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
 	return dk[:keyLen]
 }
 
-// HashBasicAuthPassword generates a salted 100,000-iteration PBKDF2-HMAC-SHA256
-// credential entry (`user:$pbkdf2-sha256$100000$<saltHex>$<dkHex>`) suitable for
-// `"basic-auth"` in `zerven.json` or `-basic-auth` on the CLI.
+// HashBasicAuthPassword generates a salted 600,000-iteration PBKDF2-HMAC-SHA256
+// credential entry (`user:$pbkdf2-sha256$600000$<saltHex>$<dkHex>`, matching
+// current OWASP PBKDF2-HMAC-SHA256 work-factor guidance) suitable for `"basic-auth"`
+// in `zerven.json` or `-basic-auth` on the CLI.
 func HashBasicAuthPassword(username, password string) (string, error) {
 	username = strings.TrimSpace(username)
 	if username == "" || strings.Contains(username, ":") {
@@ -107,20 +109,20 @@ type basicAuthScope struct {
 }
 
 // BasicAuthGuard enforces constant-time HTTP Basic Authentication across `/` or
-// specific URL path prefixes (e.g. `/admin/=ops:$pbkdf2-sha256$...`).
-// Only verified `Authorization` tokens are cached briefly so keep-alive asset
-// bursts stay sub-microsecond while invalid brute-force attempts pay the full
-// PBKDF2 work factor every time.
+// specific URL path prefixes (e.g. `/admin/=ops:$pbkdf2-sha256$...`), with a
+// bounded concurrency gate on uncached PBKDF2 verifications to bound CPU use
+// under unauthenticated credential-stuffing bursts.
 type BasicAuthGuard struct {
-	scopes []basicAuthScope
+	scopes    []basicAuthScope
+	verifySem chan struct{}
 
 	mu    sync.RWMutex
 	cache map[[32]byte]int64 // key = sha256(prefix + "\x00" + authHeader) -> expiryUnixNano
 }
 
 // ParseBasicAuthGuard parses `"basic-auth"` rules of the form:
-//   - `user:$pbkdf2-sha256$100000$<saltHex>$<dkHex>` (recommended, via `zerven hash-password`)
-//   - `user:sha256:<64-char-hex>`
+//   - `user:$pbkdf2-sha256$600000$<saltHex>$<dkHex>` (recommended, via `zerven hash-password`)
+//   - `user:sha256:<64-char-hex>` (legacy unsalted fallback; logs a startup warning)
 //   - `/admin/=user:$pbkdf2-sha256$...` (optional path-prefix scope)
 func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 	if len(specs) == 0 {
@@ -128,6 +130,7 @@ func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 	}
 	byPrefix := make(map[string][]basicAuthCredential)
 	var order []string
+	warnedLegacySHA := false
 
 	for _, raw := range specs {
 		s := strings.TrimSpace(raw)
@@ -147,6 +150,10 @@ func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 		cred, err := parseOneBasicCredential(credPart)
 		if err != nil {
 			return nil, fmt.Errorf("basic-auth rule %q: %w", raw, err)
+		}
+		if !cred.isPBKDF2 && !warnedLegacySHA {
+			warnedLegacySHA = true
+			log.Printf("security warning: basic-auth user %q uses unsalted 'sha256:' digest; migrate to salted PBKDF2 via 'zerven hash-password %s'", cred.user, cred.user)
 		}
 		if _, exists := byPrefix[prefix]; !exists {
 			order = append(order, prefix)
@@ -170,8 +177,9 @@ func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 		}
 	}
 	return &BasicAuthGuard{
-		scopes: scopes,
-		cache:  make(map[[32]byte]int64),
+		scopes:    scopes,
+		verifySem: make(chan struct{}, 8),
+		cache:     make(map[[32]byte]int64),
 	}, nil
 }
 
@@ -229,7 +237,7 @@ func parseOneBasicCredential(spec string) (basicAuthCredential, error) {
 		}, nil
 	}
 
-	return basicAuthCredential{}, errors.New("plaintext passwords are not permitted in config; generate a hash with 'zerven hash-password <user>' or use 'sha256:<hex>'")
+	return basicAuthCredential{}, errors.New("plaintext passwords are not permitted in config; generate a hash with 'zerven hash-password <user>'")
 }
 
 func scopeMatchesPath(prefix, reqPath string) bool {
@@ -275,6 +283,14 @@ func (g *BasicAuthGuard) Authorize(r *http.Request) bool {
 
 	user, pass, ok := r.BasicAuth()
 	if !ok {
+		return false
+	}
+
+	// Gate concurrent uncached PBKDF2 evaluations to prevent CPU amplification attacks.
+	select {
+	case g.verifySem <- struct{}{}:
+		defer func() { <-g.verifySem }()
+	case <-r.Context().Done():
 		return false
 	}
 

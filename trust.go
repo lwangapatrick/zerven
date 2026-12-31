@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,8 +26,9 @@ func defaultCommandRunner(name string, args ...string) ([]byte, error) {
 }
 
 // RunTrustLocalCA creates (or loads) the machine's unique local Root CA under
-// `~/.zerven/ca-cert.pem` and installs it into the OS/browser trust store so
-// `zerven -https` opens in Chrome, Safari, Edge, and `curl` with zero warnings.
+// `~/.zerven/ca-cert.pem` and installs it into the OS/browser trust store.
+// Note: Firefox maintains its own NSS trust database separate from the OS store
+// unless `security.enterprise_roots.enabled` is active.
 func RunTrustLocalCA() (TrustResult, error) {
 	return runTrustLocalCAWith(runtime.GOOS, os.Geteuid() == 0, defaultCommandRunner)
 }
@@ -121,7 +124,8 @@ func copySystemCA(isRoot bool, run commandRunner, src, dst, updater string) erro
 }
 
 // RunUntrustLocalCA removes the local `zerven` Root CA from the OS trust store
-// and deletes `~/.zerven/ca-cert.pem` and `~/.zerven/ca-key.pem`.
+// and deletes `~/.zerven/ca-cert.pem` and `~/.zerven/ca-key.pem`, returning an
+// error if trust-store removal or CA file deletion fails.
 func RunUntrustLocalCA() (TrustResult, error) {
 	return runUntrustLocalCAWith(runtime.GOOS, os.Geteuid() == 0, defaultCommandRunner)
 }
@@ -134,6 +138,10 @@ func runUntrustLocalCAWith(goos string, isRoot bool, run commandRunner) (TrustRe
 	certPath := filepath.Join(dir, "ca-cert.pem")
 	keyPath := filepath.Join(dir, "ca-key.pem")
 	cn := localCACommonName()
+	certOnDisk := false
+	if _, stErr := os.Stat(certPath); stErr == nil {
+		certOnDisk = true
+	}
 	if existing, lErr := loadCAFromDisk(certPath, keyPath); lErr == nil {
 		cn = existing.CommonName
 	}
@@ -143,40 +151,63 @@ func runUntrustLocalCAWith(goos string, isRoot bool, run commandRunner) (TrustRe
 		CommonName: cn,
 	}
 
+	var errs []string
+
 	switch goos {
 	case "darwin":
-		if _, stErr := os.Stat(certPath); stErr == nil {
+		if certOnDisk {
+			var rErr error
 			if isRoot {
-				_, _ = run("security", "remove-trusted-cert", "-d", certPath)
+				_, rErr = run("security", "remove-trusted-cert", "-d", certPath)
 			} else {
-				_, _ = run("security", "remove-trusted-cert", certPath)
+				_, rErr = run("security", "remove-trusted-cert", certPath)
 			}
+			_, dErr := run("security", "delete-certificate", "-c", cn)
+			if rErr != nil && dErr != nil {
+				errs = append(errs, fmt.Sprintf("macOS Keychain removal failed: %v", dErr))
+			}
+		} else {
+			_, _ = run("security", "delete-certificate", "-c", cn)
 		}
-		_, _ = run("security", "delete-certificate", "-c", cn)
 		res.StoreNotes = append(res.StoreNotes, "removed from macOS Keychain")
 
 	case "windows":
-		_, _ = run("certutil", "-user", "-delstore", "Root", cn)
+		if out, cErr := run("certutil", "-user", "-delstore", "Root", cn); cErr != nil && certOnDisk {
+			errs = append(errs, fmt.Sprintf("windows root store removal failed (%v): %s", cErr, strings.TrimSpace(string(out))))
+		}
 		res.StoreNotes = append(res.StoreNotes, "removed from Windows Current-User Root Store")
 
 	case "linux":
 		if home, hErr := os.UserHomeDir(); hErr == nil {
 			nssDir := filepath.Join(home, ".pki", "nssdb")
-			_, _ = run("certutil", "-d", "sql:"+nssDir, "-D", "-n", cn)
+			if _, stErr := os.Stat(nssDir); stErr == nil {
+				_, _ = run("certutil", "-d", "sql:"+nssDir, "-D", "-n", cn)
+			}
 		}
 		for _, p := range []string{"/usr/local/share/ca-certificates/zerven-local-ca.crt", "/etc/pki/ca-trust/source/anchors/zerven-local-ca.pem"} {
 			if _, stErr := os.Stat(p); stErr == nil {
 				if isRoot {
-					_ = os.Remove(p)
+					if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+						errs = append(errs, fmt.Sprintf("remove %s: %v", p, rmErr))
+					}
+					_, _ = run("update-ca-certificates")
 				} else {
-					_, _ = run("sudo", "rm", "-f", p)
+					if out, sErr := run("sudo", "rm", "-f", p); sErr != nil {
+						errs = append(errs, fmt.Sprintf("sudo rm %s failed (%v): %s", p, sErr, strings.TrimSpace(string(out))))
+					}
 				}
 			}
 		}
 		res.StoreNotes = append(res.StoreNotes, "removed from Linux trust store")
 	}
 
-	_ = os.Remove(certPath)
-	_ = os.Remove(keyPath)
+	for _, p := range []string{certPath, keyPath} {
+		if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			errs = append(errs, fmt.Sprintf("delete %s: %v", p, rmErr))
+		}
+	}
+	if len(errs) > 0 {
+		return res, errors.New(strings.Join(errs, "; "))
+	}
 	return res, nil
 }

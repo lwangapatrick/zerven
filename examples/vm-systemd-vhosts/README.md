@@ -17,12 +17,8 @@ Replaces `/etc/nginx/sites-enabled/*.conf` on an Ubuntu, Debian, or RHEL/Rocky V
    sudo systemctl daemon-reload
    sudo systemctl enable --now zerven
    ```
-4. **Zero-downtime route reload (`SIGHUP`):**
+4. **Validate & reload routes (`SIGHUP`):**
    ```bash
-   zerven validate -config /etc/zerven/zerven.json && sudo systemctl reload zerven
+   sudo zerven validate -config /etc/zerven/zerven.json && sudo systemctl reload zerven
    ```
-   *(Note: Certbot certificate renewals on disk are detected and hot-swapped in RAM automatically—no post-renewal hook required.)*
-
----
-
-**Prepared by: Lwanga Nyambare**
+   *(Note: `zerven service -config ...` automatically emits `systemd` `LoadCredential=` directives for `0600 root:root` Certbot keys; add a 1-line `/etc/letsencrypt/renewal-hooks/deploy/zerven.sh` running `systemctl restart zerven` so PID 1 refreshes credentials on renewal.)*

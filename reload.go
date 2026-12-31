@@ -9,7 +9,8 @@ import (
 
 // ReloadableRuntime wraps an active `*ServerRuntime` (and optional `*MultiCertSelector`)
 // behind lock-free `atomic.Pointer`s so `SIGHUP` (`systemctl reload zerven`) swaps
-// routes, virtual hosts, rate limiters, and TLS certificates with zero dropped requests.
+// routes, virtual hosts, rate limiters, and TLS certificates while draining
+// in-flight requests on the retiring runtime before closing its background resources.
 type ReloadableRuntime struct {
 	activeRT   atomic.Pointer[ServerRuntime]
 	activeCert atomic.Pointer[MultiCertSelector]
@@ -35,8 +36,8 @@ func NewReloadableRuntime(cfg Config, tlsCheckInterval time.Duration) (*Reloadab
 }
 
 // ValidateConfig verifies a `Config` (including all virtual hosts, RE2 regexes,
-// upstream URLs, static root directories, and TLS certificate keypairs) without
-// binding a network listener (`zerven validate -config zerven.json`).
+// upstream URLs, static root directories, trusted proxy CIDRs, and TLS certificate
+// keypairs) without binding a network listener (`zerven validate -config zerven.json`).
 func ValidateConfig(cfg Config) error {
 	rr, _, err := NewReloadableRuntime(cfg, 0)
 	if err != nil {
@@ -48,6 +49,8 @@ func ValidateConfig(cfg Config) error {
 
 func (rr *ReloadableRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rt := rr.activeRT.Load(); rt != nil {
+		rt.inflight.Add(1)
+		defer rt.inflight.Add(-1)
 		rt.Handler.ServeHTTP(w, r)
 	}
 }
@@ -59,7 +62,8 @@ func (rr *ReloadableRuntime) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Ce
 
 // Reload validates and constructs a fresh runtime + TLS selector from `nextCfg`
 // before atomically swapping it in. If validation fails, the existing active
-// runtime continues serving traffic uninterrupted.
+// runtime continues serving traffic uninterrupted. In-flight requests on the
+// previous runtime drain cleanly before its background tickers/idle pools close.
 func (rr *ReloadableRuntime) Reload(nextCfg Config) error {
 	nextRT, err := NewServerRuntime(nextCfg)
 	if err != nil {
@@ -70,14 +74,20 @@ func (rr *ReloadableRuntime) Reload(nextCfg Config) error {
 		nextRT.Close()
 		return err
 	}
-	if nextSel != nil {
-		rr.activeCert.Store(nextSel)
-	}
+	rr.activeCert.Store(nextSel)
 	oldRT := rr.activeRT.Swap(nextRT)
 	if oldRT != nil {
-		time.AfterFunc(250*time.Millisecond, oldRT.Close)
+		go drainAndCloseRuntime(oldRT, 30*time.Second)
 	}
 	return nil
+}
+
+func drainAndCloseRuntime(rt *ServerRuntime, maxWait time.Duration) {
+	deadline := time.Now().Add(maxWait)
+	for rt.inflight.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	rt.Close()
 }
 
 func (rr *ReloadableRuntime) Close() {
