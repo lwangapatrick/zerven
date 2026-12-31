@@ -333,16 +333,22 @@ func ConvertNginxString(src, baseDir string) (*NginxImportResult, error) {
 func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error) {
 	res := &NginxImportResult{}
 
-	// 1. Unwrap `http { ... }`, audit top-level process directives (`worker_processes`, `events`, `load_module`), and expand local `include` globs.
-	var httpStmts []nginxStmt
-	for _, st := range ast {
+	// 1. Expand local `include` directives recursively across top-level, `http`, `server`, and `location` blocks (e.g. `sites-enabled/*`, `proxy_params`, Certbot `options-ssl-nginx.conf`).
+	expandedAST, err := expandNginxIncludes(res, ast, baseDir, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. Unwrap `http { ... }` and audit top-level process directives (`worker_processes`, `events`, `load_module`).
+	var expanded []nginxStmt
+	for _, st := range expandedAST {
 		if len(st.Args) == 0 {
 			continue
 		}
 		switch st.Args[0] {
 		case "http":
 			if st.Block != nil {
-				httpStmts = append(httpStmts, st.Block...)
+				expanded = append(expanded, st.Block...)
 			}
 		case "events", "worker_processes", "worker_rlimit_nofile", "pid", "user", "daemon", "pcre_jit":
 			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "Go runtime manages goroutine scheduling, epoll/kqueue & process lifecycle automatically")
@@ -351,54 +357,8 @@ func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error
 		case "load_module":
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "dynamic NGINX C module has no zerven equivalent — verify what behaviour this module provides")
 		default:
-			httpStmts = append(httpStmts, st)
+			expanded = append(expanded, st)
 		}
-	}
-
-	var expanded []nginxStmt
-	for _, st := range httpStmts {
-		if st.Block == nil && len(st.Args) == 2 && st.Args[0] == "include" {
-			// Standard MIME table include is built into zerven; other includes must resolve or be flagged.
-			incTarget := st.Args[1]
-			if filepath.Base(incTarget) == "mime.types" {
-				res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "standard web MIME types are built directly into zerven")
-				continue
-			}
-			if baseDir == "" {
-				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "included file was not provided — pass included files explicitly so no directives are missed")
-				continue
-			}
-			pattern := incTarget
-			if !filepath.IsAbs(pattern) {
-				pattern = filepath.Join(baseDir, pattern)
-			}
-			matches, _ := filepath.Glob(pattern)
-			sort.Strings(matches)
-			if len(matches) == 0 {
-				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", fmt.Sprintf("include pattern %q matched 0 local files — inspect included snippets manually", incTarget))
-				continue
-			}
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "", fmt.Sprintf("expanded %d included file(s)", len(matches)))
-			for _, m := range matches {
-				incBytes, rErr := os.ReadFile(m)
-				if rErr != nil {
-					res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", fmt.Sprintf("unable to read included file: %v", rErr))
-					continue
-				}
-				incToks, tErr := tokenizeNginx(string(incBytes))
-				if tErr != nil {
-					return nil, fmt.Errorf("%s: %w", m, tErr)
-				}
-				p2 := 0
-				incAST, pErr := parseNginxBlock(incToks, &p2, true, m)
-				if pErr != nil {
-					return nil, pErr
-				}
-				expanded = append(expanded, incAST...)
-			}
-			continue
-		}
-		expanded = append(expanded, st)
 	}
 
 	upstreams := make(map[string]parsedUpstream)
@@ -537,7 +497,11 @@ func convertNginxAST(ast []nginxStmt, baseDir string) (*NginxImportResult, error
 						fmt.Sprintf("regex or non-standard server_name %q is not supported in zerven sites (%v)", h, err))
 					continue
 				}
-				out.Sites[h] = sv.cfg
+				if existing, exists := out.Sites[h]; exists {
+					out.Sites[h] = mergeExportedSiteConfig(existing, sv.cfg)
+				} else {
+					out.Sites[h] = sv.cfg
+				}
 			}
 		}
 		res.Summary = append(res.Summary, fmt.Sprintf("generated multi-domain zerven.json (%d virtual hosts, %d upstream pools)", len(out.Sites), len(upstreams)))
@@ -649,16 +613,148 @@ func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
 				}
 			}
 		case "return":
-			if len(st.Args) >= 3 && (st.Args[1] == "301" || st.Args[1] == "308") && strings.HasPrefix(st.Args[2], "https://") {
+			if len(st.Args) >= 3 && (st.Args[1] == "301" || st.Args[1] == "302" || st.Args[1] == "307" || st.Args[1] == "308") && strings.HasPrefix(st.Args[2], "https://") {
 				hasHTTPSReturn = true
+			} else if len(st.Args) == 2 && st.Args[1] == "404" {
+				// Certbot appends `return 404; # managed by Certbot` after `if ($host = ...) { return 301 https://...; }`
 			} else {
 				return false
+			}
+		case "if":
+			if len(st.Block) == 0 {
+				return false
+			}
+			for _, inner := range st.Block {
+				if len(inner.Args) >= 3 && inner.Args[0] == "return" &&
+					(inner.Args[1] == "301" || inner.Args[1] == "302" || inner.Args[1] == "307" || inner.Args[1] == "308") &&
+					strings.HasPrefix(inner.Args[2], "https://") {
+					hasHTTPSReturn = true
+				} else {
+					return false
+				}
 			}
 		default:
 			return false
 		}
 	}
 	return hasHTTPSReturn
+}
+
+func expandNginxIncludes(res *NginxImportResult, stmts []nginxStmt, baseDir string, depth int) ([]nginxStmt, error) {
+	var out []nginxStmt
+	for _, st := range stmts {
+		if st.Block != nil {
+			expandedChild, err := expandNginxIncludes(res, st.Block, baseDir, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			st.Block = expandedChild
+			out = append(out, st)
+			continue
+		}
+		if len(st.Args) != 2 || st.Args[0] != "include" {
+			out = append(out, st)
+			continue
+		}
+
+		incTarget := st.Args[1]
+		if filepath.Base(incTarget) == "mime.types" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "standard web MIME types are built directly into zerven")
+			continue
+		}
+		if baseDir == "" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "included file was not provided — pass included files explicitly so no directives are missed")
+			continue
+		}
+		if depth > 8 {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "nested include depth > 8 — inspect included snippets manually")
+			continue
+		}
+
+		pattern := incTarget
+		if !filepath.IsAbs(pattern) {
+			pattern = filepath.Join(baseDir, incTarget)
+		}
+		matches, _ := filepath.Glob(pattern)
+		if len(matches) == 0 && !filepath.IsAbs(incTarget) && st.File != "" {
+			fileDir := filepath.Dir(st.File)
+			if fileDir != "." && fileDir != baseDir {
+				altPattern := filepath.Join(fileDir, incTarget)
+				matches, _ = filepath.Glob(altPattern)
+				if len(matches) > 0 {
+					pattern = altPattern
+				}
+			}
+		}
+		sort.Strings(matches)
+		if len(matches) == 0 {
+			if strings.ContainsAny(incTarget, "*?[") {
+				if dirInfo, statErr := os.Stat(filepath.Dir(pattern)); statErr == nil && dirInfo.IsDir() {
+					res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
+						fmt.Sprintf("wildcard include directory %q is empty (0 matching files)", filepath.Dir(incTarget)))
+					continue
+				}
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+				fmt.Sprintf("include pattern %q matched 0 local files — inspect included snippets manually", incTarget))
+			continue
+		}
+
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "", fmt.Sprintf("expanded %d included file(s)", len(matches)))
+		for _, m := range matches {
+			incBytes, rErr := os.ReadFile(m)
+			if rErr != nil {
+				res.addItem(m, 1, []string{"include", m}, NginxStatusManualReview, "", fmt.Sprintf("unable to read included file: %v", rErr))
+				continue
+			}
+			incToks, tErr := tokenizeNginx(string(incBytes))
+			if tErr != nil {
+				return nil, fmt.Errorf("%s: %w", m, tErr)
+			}
+			p2 := 0
+			incAST, pErr := parseNginxBlock(incToks, &p2, true, m)
+			if pErr != nil {
+				return nil, pErr
+			}
+			expandedInc, eErr := expandNginxIncludes(res, incAST, baseDir, depth+1)
+			if eErr != nil {
+				return nil, eErr
+			}
+			out = append(out, expandedInc...)
+		}
+	}
+	return out, nil
+}
+
+func mergeExportedSiteConfig(dst, src exportedJSONConfig) exportedJSONConfig {
+	if dst.Root == "" {
+		dst.Root = src.Root
+	}
+	dst.SPA = dst.SPA || src.SPA
+	dst.List = dst.List || src.List
+	if dst.Gzip == nil {
+		dst.Gzip = src.Gzip
+	}
+	dst.Quiet = dst.Quiet || src.Quiet
+	for _, imm := range src.Immutable {
+		dst.Immutable = appendUniqueStr(dst.Immutable, imm)
+	}
+	for _, prx := range src.Proxy {
+		dst.Proxy = appendUniqueStr(dst.Proxy, prx)
+	}
+	for _, rw := range src.Rewrite {
+		dst.Rewrite = appendUniqueStr(dst.Rewrite, rw)
+	}
+	if src.Burst > dst.Burst {
+		dst.Burst = src.Burst
+	}
+	if dst.TLSCert == "" {
+		dst.TLSCert = src.TLSCert
+	}
+	if dst.TLSKey == "" {
+		dst.TLSKey = src.TLSKey
+	}
+	return dst
 }
 
 func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream) {
@@ -783,13 +879,13 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed ssl_certificate_key directive")
 		}
 
-	case "ssl_protocols", "ssl_prefer_server_ciphers", "ssl_session_cache", "ssl_session_timeout", "ssl_session_tickets":
+	case "ssl_protocols", "ssl_prefer_server_ciphers", "ssl_session_cache", "ssl_session_timeout", "ssl_session_tickets", "ssl_ciphers", "ssl_dhparam":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "TLS 1.2/1.3",
-			"Go crypto/tls enforces modern TLS 1.2 & TLS 1.3 cipher suites automatically")
+			"Go crypto/tls enforces modern ECDHE TLS 1.2 & TLS 1.3 cipher suites automatically; custom OpenSSL cipher strings/DH params are not used")
 
-	case "ssl_ciphers", "ssl_stapling", "ssl_stapling_verify", "ssl_dhparam", "ssl_trusted_certificate":
+	case "ssl_stapling", "ssl_stapling_verify", "ssl_trusted_certificate":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			fmt.Sprintf("custom TLS tuning %q is not configurable in zerven.json — confirm Go stdlib TLS 1.2/1.3 defaults meet compliance needs", name))
+			fmt.Sprintf("custom TLS staple/trust directive %q is not configurable in zerven.json — confirm Go stdlib TLS defaults meet compliance needs", name))
 
 	case "ssl_verify_client", "ssl_client_certificate":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",

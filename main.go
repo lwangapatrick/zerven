@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.7.0"
+	version           = "1.7.1"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -341,6 +341,17 @@ func isRegularFileWithinRoot(rootAbs, rootReal, relClean string) (string, fs.Fil
 		return "", nil, false
 	}
 	return p, fi, true
+}
+
+func resolveListenAddr(addrFlag string, portFlag int) string {
+	addr := strings.TrimSpace(addrFlag)
+	if addr == "" {
+		return fmt.Sprintf(":%d", portFlag)
+	}
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(portFlag))
 }
 
 func hasImmutablePrefix(cleanPath string, prefixes []string) bool {
@@ -1131,10 +1142,7 @@ func main() {
 		rootDir = flag.Arg(0)
 	}
 
-	listenAddr := *addrFlag
-	if listenAddr == "" {
-		listenAddr = fmt.Sprintf(":%d", *portFlag)
-	}
+	listenAddr := resolveListenAddr(*addrFlag, *portFlag)
 
 	if *serviceFlag {
 		exePath, _ := os.Executable()
@@ -1208,7 +1216,11 @@ func main() {
 
 	if *validateFlag {
 		if vErr := ValidateConfig(cfg); vErr != nil {
-			fmt.Fprintf(os.Stderr, "zerven validate failed: %v\n", vErr)
+			if errors.Is(vErr, fs.ErrPermission) {
+				fmt.Fprintf(os.Stderr, "zerven validate failed: %v (hint: file requires elevated read permissions, e.g. root-owned TLS key — try running with sudo)\n", vErr)
+			} else {
+				fmt.Fprintf(os.Stderr, "zerven validate failed: %v\n", vErr)
+			}
 			os.Exit(1)
 		}
 		src := *configFlag
