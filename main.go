@@ -512,7 +512,8 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	if cfg.LogFormat != "" && cfg.LogFormat != "text" && cfg.LogFormat != "json" {
 		return nil, fmt.Errorf("invalid log format %q (want text or json)", cfg.LogFormat)
 	}
-	hasStaticRoot := !(allowProxyOnly && strings.TrimSpace(cfg.RootDir) == "" && len(cfg.ProxyRules) > 0)
+	proxyOnly := allowProxyOnly && strings.TrimSpace(cfg.RootDir) == "" && len(cfg.ProxyRules) > 0
+	hasStaticRoot := !proxyOnly
 	var rootAbs, rootReal string
 	if hasStaticRoot {
 		var err error
