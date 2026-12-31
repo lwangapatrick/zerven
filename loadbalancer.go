@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -21,9 +22,9 @@ type upstreamNode struct {
 }
 
 // UpstreamPool routes a path prefix across 1..N upstream HTTP/HTTPS servers using
-// round-robin or least-connections, with passive failover, active health probes,
-// upstream Host/SNI alignment, optional path-prefix stripping, and a high-concurrency
-// pooled HTTP transport.
+// round-robin or least-connections, with passive dial failover on idempotent requests,
+// active health probes, upstream Host/SNI alignment, optional path-prefix stripping,
+// request-body size caps, and a pooled HTTP transport.
 type UpstreamPool struct {
 	Prefix         string
 	StripPrefix    bool
@@ -32,6 +33,8 @@ type UpstreamPool struct {
 	HealthInterval time.Duration
 	DebugHeaders   bool
 	TrustProxy     bool
+	TrustedNets    []*net.IPNet
+	MaxBodyBytes   int64
 	transport      *http.Transport
 	nodes          []*upstreamNode
 	rrCounter      atomic.Uint64
@@ -40,9 +43,38 @@ type UpstreamPool struct {
 
 type retrySignalKey struct{}
 
+// responseStartedTracker records whether any response header or body byte has
+// already been written to `ResponseWriter`, preventing passive failover from
+// re-trying a request after partial upstream output has begun.
+type responseStartedTracker struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (rst *responseStartedTracker) WriteHeader(code int) {
+	rst.started = true
+	rst.ResponseWriter.WriteHeader(code)
+}
+
+func (rst *responseStartedTracker) Write(b []byte) (int, error) {
+	rst.started = true
+	return rst.ResponseWriter.Write(b)
+}
+
+func (rst *responseStartedTracker) Flush() {
+	if f, ok := rst.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (rst *responseStartedTracker) Unwrap() http.ResponseWriter {
+	return rst.ResponseWriter
+}
+
 func newPooledUpstreamTransport() *http.Transport {
+	// Intentionally omits `http.ProxyFromEnvironment` so stray ambient HTTP_PROXY
+	// variables on a VM never intercept internal `127.0.0.1` backend traffic.
 	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   5 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -52,6 +84,7 @@ func newPooledUpstreamTransport() *http.Transport {
 		MaxIdleConnsPerHost:   128,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 }
@@ -108,7 +141,7 @@ func (p *UpstreamPool) Matches(rawPath string) bool {
 	return false
 }
 
-func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, stripPrefix bool) (*UpstreamPool, error) {
+func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, stripPrefix bool, extraOpts ...func(*UpstreamPool)) (*UpstreamPool, error) {
 	if !strings.HasPrefix(prefix, "/") {
 		return nil, fmt.Errorf("proxy prefix %q must start with '/'", prefix)
 	}
@@ -132,6 +165,9 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		transport:      tr,
 		stopCh:         make(chan struct{}),
 	}
+	for _, fn := range extraOpts {
+		fn(pool)
+	}
 
 	for _, raw := range rawTargets {
 		raw = strings.TrimSpace(raw)
@@ -139,9 +175,9 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			continue
 		}
 		u, err := url.Parse(raw)
-		if err != nil || u.Scheme == "" || u.Host == "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			tr.CloseIdleConnections()
-			return nil, fmt.Errorf("invalid proxy upstream %q", raw)
+			return nil, fmt.Errorf("invalid proxy upstream %q for prefix %q (expected http:// or https:// host[:port])", raw, prefix)
 		}
 		targetURL := u
 		node := &upstreamNode{
@@ -157,14 +193,21 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		rp.Director = func(req *http.Request) {
 			incomingHost := req.Host
 			incomingTLS := req.TLS != nil
+			peerTrusted := isTrustedProxyPeer(req.RemoteAddr, pool.TrustProxy, pool.TrustedNets)
 			priorFwdHost := strings.TrimSpace(req.Header.Get("X-Forwarded-Host"))
 			priorFwdProto := strings.TrimSpace(req.Header.Get("X-Forwarded-Proto"))
+			priorRealIP := strings.TrimSpace(req.Header.Get("X-Real-IP"))
 			origReqPath := req.URL.Path
+
+			if !peerTrusted {
+				// Prevent untrusted direct clients from spoofing upstream X-Forwarded-For chains.
+				req.Header.Del("X-Forwarded-For")
+			}
 
 			origDirector(req)
 
 			// Align outbound Host header with the upstream target host so Cloudflare,
-			// AWS API Gateway, Vercel, and multi-tenant TLS SNI upstreams never reject
+			// AWS API Gateway, Vercel, and multi-tenant TLS SNI upstreams do not reject
 			// requests with 403/421, while preserving the client Host in X-Forwarded-Host.
 			req.Host = targetURL.Host
 
@@ -174,12 +217,18 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 				req.URL.RawPath = ""
 			}
 
-			if trustProxy && priorFwdHost != "" {
+			if peerTrusted && priorRealIP != "" {
+				req.Header.Set("X-Real-IP", priorRealIP)
+			} else if peerIP := peerHostFromRemoteAddr(req.RemoteAddr); peerIP != "" {
+				req.Header.Set("X-Real-IP", peerIP)
+			}
+
+			if peerTrusted && priorFwdHost != "" {
 				req.Header.Set("X-Forwarded-Host", priorFwdHost)
 			} else if incomingHost != "" {
 				req.Header.Set("X-Forwarded-Host", incomingHost)
 			}
-			if trustProxy && priorFwdProto != "" {
+			if peerTrusted && priorFwdProto != "" {
 				req.Header.Set("X-Forwarded-Proto", priorFwdProto)
 			} else if incomingTLS {
 				req.Header.Set("X-Forwarded-Proto", "https")
@@ -194,10 +243,18 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			}
 		}
 		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				setNote(w, "413-max-body")
+				http.Error(w, "413 request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			node.alive.Store(false)
 			if failedPtr, ok := r.Context().Value(retrySignalKey{}).(*bool); ok && failedPtr != nil {
-				*failedPtr = true
-				return
+				if rst, isRST := w.(*responseStartedTracker); !isRST || !rst.started {
+					*failedPtr = true
+					return
+				}
 			}
 			http.Error(w, "bad gateway: upstream unavailable", http.StatusBadGateway)
 		}
@@ -245,7 +302,9 @@ func (p *UpstreamPool) healthLoop() {
 				resp, err := client.Get(probeURL)
 				if err == nil {
 					_ = resp.Body.Close()
-					n.alive.Store(resp.StatusCode < 500)
+					// Treat 2xx/3xx (plus 401/403 auth-gated probes) as alive, but mark 404/429/5xx unhealthy.
+					ok := (resp.StatusCode >= 200 && resp.StatusCode < 400) || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+					n.alive.Store(ok)
 				} else {
 					n.alive.Store(false)
 				}
@@ -290,6 +349,17 @@ func isUpgradeRequest(r *http.Request) bool {
 }
 
 func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.MaxBodyBytes > 0 {
+		if r.ContentLength > p.MaxBodyBytes {
+			setNote(w, "413-max-body")
+			http.Error(w, "413 request entity too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, p.MaxBodyBytes)
+		}
+	}
+
 	upgrade := isUpgradeRequest(r)
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
@@ -297,7 +367,8 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetReadDeadline(time.Time{})
 	}
 
-	idempotent := (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !upgrade
+	// Safe passive failover applies strictly to bodyless idempotent requests before any response byte is written.
+	idempotent := (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !upgrade && (r.ContentLength <= 0)
 	maxAttempts := 1
 	if idempotent && len(p.nodes) > 1 {
 		maxAttempts = len(p.nodes)
@@ -323,10 +394,11 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		if idempotent && attempt+1 < maxAttempts {
 			dialFailed := false
+			rst := &responseStartedTracker{ResponseWriter: w}
 			ctx := context.WithValue(r.Context(), retrySignalKey{}, &dialFailed)
-			node.proxy.ServeHTTP(w, r.WithContext(ctx))
+			node.proxy.ServeHTTP(rst, r.WithContext(ctx))
 			node.inflight.Add(-1)
-			if dialFailed {
+			if dialFailed && !rst.started {
 				continue
 			}
 			setNote(w, "lb->"+node.label)
@@ -343,7 +415,7 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "service unavailable: all upstream backends failed", http.StatusServiceUnavailable)
 }
 
-func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, defaultStrip bool) ([]*UpstreamPool, error) {
+func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, defaultStrip bool, extraOpts ...func(*UpstreamPool)) ([]*UpstreamPool, error) {
 	var pools []*UpstreamPool
 	for _, spec := range specs {
 		spec = strings.TrimSpace(spec)
@@ -364,7 +436,7 @@ func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval
 		}
 		prefix := strings.TrimSpace(spec[:eq])
 		targets := strings.Split(spec[eq+1:], ",")
-		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders, trustProxy, ruleStrip)
+		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders, trustProxy, ruleStrip, extraOpts...)
 		if err != nil {
 			for _, existing := range pools {
 				existing.Close()

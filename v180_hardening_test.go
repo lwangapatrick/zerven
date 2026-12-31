@@ -1,0 +1,308 @@
+package main
+
+import (
+	"crypto/tls"
+	"flag"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFromNginxIndependentASTCompletenessAndListenerEquivalence(t *testing.T) {
+	// Independently hand-counted fixture: every block header and every child directive is numbered [1..22].
+	conf := `
+events {                                                      # 1: events
+    worker_connections 768;                                   # 2: worker_connections
+}
+http {                                                        # 3: http
+    gzip off;                                                 # 4: gzip off
+    client_max_body_size 10m;                                 # 5: client_max_body_size
+    map $http_upgrade $connection_upgrade {                   # 6: map
+        default upgrade;                                      # 7: default upgrade
+    }
+    geo $blocked_ip {                                         # 8: geo
+        default 0;                                            # 9: default 0
+    }
+    server {                                                  # 10: server (port-80 redirect stub)
+        if ($host = app.example.com) {                        # 11: if
+            return 301 https://$host$request_uri;             # 12: return 301
+        }
+        listen 80;                                            # 13: listen 80
+        server_name app.example.com;                          # 14: server_name
+        return 404;                                           # 15: return 404
+    }
+    server {                                                  # 16: server (active)
+        listen unix:/run/app.sock;                            # 17: listen unix:...
+        server_name app.example.com;                          # 18: server_name
+        root /var/www/app;                                    # 19: root
+        location ~ \.php$ {                                   # 20: regex location
+            fastcgi_pass 127.0.0.1:9000;                      # 21: fastcgi_pass
+        }
+        location @fallback {                                  # 22: named location
+            return 502;                                       # 23: return 502
+        }
+    }
+}
+`
+	const wantExactDirectives = 23
+
+	res, err := ConvertNginxString(conf, "")
+	if err != nil {
+		t.Fatalf("ConvertNginxString: %v", err)
+	}
+	sum := res.ConvertedCount + res.ConvertedDiffCount + res.ManualReviewCount + res.NotApplicableCount
+	if res.TotalDirectives != wantExactDirectives || len(res.Items) != wantExactDirectives || sum != wantExactDirectives {
+		var sb strings.Builder
+		res.WriteReport(&sb)
+		t.Fatalf("AST completeness mismatch: total=%d items=%d sum=%d, want exact %d:\n%s",
+			res.TotalDirectives, len(res.Items), sum, wantExactDirectives, sb.String())
+	}
+
+	// Verify gzip=false and max-body-bytes=10485760 were preserved in generated JSON.
+	tmpJSON := filepath.Join(t.TempDir(), "zerven.json")
+	if err := os.WriteFile(tmpJSON, res.JSONBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var parsed Config
+	parsed.EnableCompression = true
+	if err := applyConfigFile(tmpJSON, flag.NewFlagSet("ast", flag.ContinueOnError), &parsed); err != nil {
+		t.Fatalf("applyConfigFile: %v", err)
+	}
+	if parsed.EnableCompression {
+		t.Fatal("expected 'gzip off;' to set EnableCompression=false")
+	}
+	if parsed.MaxBodyBytes != 10*1024*1024 {
+		t.Fatalf("MaxBodyBytes = %d, want %d", parsed.MaxBodyBytes, 10*1024*1024)
+	}
+
+	// Multi-port active servers (:8080 + :9090) and duplicate active server_name must BOTH flag MANUAL REVIEW!
+	multiPortAndDupHost := `
+server {
+    listen 8080;
+    server_name dup.example.com;
+    root /var/www/a;
+}
+server {
+    listen 9090;
+    server_name dup.example.com;
+    root /var/www/b;
+}
+`
+	mpRes, err := ConvertNginxString(multiPortAndDupHost, "")
+	if err != nil {
+		t.Fatalf("ConvertNginxString(multiPortAndDupHost): %v", err)
+	}
+	if mpRes.ManualReviewCount < 2 {
+		var sb strings.Builder
+		mpRes.WriteReport(&sb)
+		t.Fatalf("expected >= 2 manual-review items (multi-port + duplicate server_name), got %d:\n%s",
+			mpRes.ManualReviewCount, sb.String())
+	}
+	mpSum := mpRes.ConvertedCount + mpRes.ConvertedDiffCount + mpRes.ManualReviewCount + mpRes.NotApplicableCount
+	if mpSum != mpRes.TotalDirectives {
+		t.Fatalf("bucket sum (%d) != TotalDirectives (%d)", mpSum, mpRes.TotalDirectives)
+	}
+
+	// Cyclic includes + .dpkg-old backups + subdirectories inside wildcard globs must not hang or abort!
+	incDir := t.TempDir()
+	sitesDir := filepath.Join(incDir, "sites-enabled")
+	if err := os.MkdirAll(filepath.Join(sitesDir, "nested-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sitesDir, "old.dpkg-old"), []byte("corrupt {{{{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cycleA := filepath.Join(sitesDir, "a.conf")
+	cycleB := filepath.Join(sitesDir, "b.conf")
+	if err := os.WriteFile(cycleA, []byte("include b.conf;\nserver { listen 80; server_name a.example.com; root /var/www/a; }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cycleB, []byte("include a.conf;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mainConf := filepath.Join(incDir, "nginx.conf")
+	if err := os.WriteFile(mainConf, []byte("http { include sites-enabled/*; }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cycRes, err := ConvertNginxFiles([]string{mainConf})
+	if err != nil {
+		t.Fatalf("ConvertNginxFiles(cycle+backups): %v", err)
+	}
+	if cycRes.ManualReviewCount == 0 {
+		t.Fatal("expected cyclic include to flag MANUAL REVIEW")
+	}
+	cycSum := cycRes.ConvertedCount + cycRes.ConvertedDiffCount + cycRes.ManualReviewCount + cycRes.NotApplicableCount
+	if cycSum != cycRes.TotalDirectives {
+		t.Fatalf("cycle audit sum (%d) != TotalDirectives (%d)", cycSum, cycRes.TotalDirectives)
+	}
+}
+
+func TestSystemdLoadCredentialForUnreadableCertbotKeyAndPathQuoting(t *testing.T) {
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "fullchain.pem")
+	keyFile := filepath.Join(dir, "privkey.pem")
+	writeTestCertPair(t, certFile, keyFile, "secure.example.com", "unit", []string{"secure.example.com"})
+
+	// Copy cert & key into a simulated systemd CREDENTIALS_DIRECTORY under their deterministic credential IDs.
+	credDir := filepath.Join(dir, "run-credentials")
+	if err := os.MkdirAll(credDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	certBytes, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, systemdCredentialID(certFile)), certBytes, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, systemdCredentialID(keyFile)), keyBytes, 0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an unprivileged DynamicUser unable to access /etc/letsencrypt/live (remove original files to simulate ErrNotExist/ErrPermission fallback).
+	if err := os.Remove(keyFile); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+
+	rootDir := t.TempDir()
+	writeTestFile(t, rootDir, "index.html", "<h1>TLS via LoadCredential</h1>")
+	cfg := Config{
+		RootDir: rootDir,
+		TLSCert: certFile,
+		TLSKey:  keyFile,
+	}
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatalf("ValidateConfig via CREDENTIALS_DIRECTORY failed: %v", err)
+	}
+
+	sel, err := BuildMultiCertSelector(cfg, time.Hour)
+	if err != nil || sel == nil {
+		t.Fatalf("BuildMultiCertSelector via CREDENTIALS_DIRECTORY: sel=%v err=%v", sel, err)
+	}
+	gotCert, err := sel.GetCertificate(&tls.ClientHelloInfo{ServerName: "secure.example.com"})
+	if err != nil || gotCert == nil {
+		t.Fatalf("GetCertificate failed: %v", err)
+	}
+
+	// Verify systemd unit generation quotes spaces, emits LoadCredential=, and sets ProtectHome=read-only for /home roots.
+	tlsFiles, _ := collectConfigTLSAndRootPaths(cfg)
+	unit := GenerateSystemdUnit(ServiceOptions{
+		BinaryPath: "/opt/my apps/zerven",
+		ConfigPath: "/etc/zerven/my config.json",
+		ListenAddr: ":443",
+		TLSFiles:   tlsFiles,
+		RootDirs:   []string{"/home/deploy/public"},
+	})
+	if !strings.Contains(unit, "LoadCredential="+systemdCredentialID(keyFile)+":") {
+		t.Fatalf("unit missing LoadCredential for keyFile:\n%s", unit)
+	}
+	if !strings.Contains(unit, `"/opt/my apps/zerven"`) || !strings.Contains(unit, `"/etc/zerven/my config.json"`) {
+		t.Fatalf("unit did not quote space-containing paths:\n%s", unit)
+	}
+	if !strings.Contains(unit, "ProtectHome=read-only") {
+		t.Fatalf("expected ProtectHome=read-only when serving under /home:\n%s", unit)
+	}
+}
+
+func TestPBKDF2WorkFactor600kTrustedProxyCIDRsMaxBodyAndStaticAPIConvention(t *testing.T) {
+	// 1. 600,000-iteration PBKDF2 default + backwards-compatible verification.
+	h, err := HashBasicAuthPassword("ops", "correct-horse-battery-staple")
+	if err != nil {
+		t.Fatalf("HashBasicAuthPassword: %v", err)
+	}
+	if !strings.HasPrefix(h, "ops:$pbkdf2-sha256$600000$") {
+		t.Fatalf("expected 600000 PBKDF2 iterations, got %q", h)
+	}
+
+	// 2. Trusted-proxies CIDR enforcement + MaxBodyBytes 413 enforcement.
+	var seenRealIP, seenXFF string
+	upstreamSafe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenRealIP = r.Header.Get("X-Real-IP")
+		seenXFF = r.Header.Get("X-Forwarded-For")
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	defer upstreamSafe.Close()
+
+	staticRoot := t.TempDir()
+	writeTestFile(t, staticRoot, "index.html", "<h1>Home</h1>")
+	writeTestFile(t, staticRoot, "api/openapi.json", `{"openapi":"3.1.0"}`)
+
+	// Non-SPA static site serves `/api/openapi.json` normally!
+	rtStatic, err := NewServerRuntime(Config{
+		RootDir: staticRoot,
+		SPAMode: false,
+		Quiet:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtStatic.Close()
+
+	recStaticAPI := httptest.NewRecorder()
+	rtStatic.Handler.ServeHTTP(recStaticAPI, httptest.NewRequest(http.MethodGet, "http://example.com/api/openapi.json", nil))
+	if recStaticAPI.Code != http.StatusOK || !strings.Contains(recStaticAPI.Body.String(), "3.1.0") {
+		t.Fatalf("expected non-SPA static /api/openapi.json -> 200, got %d (%q)", recStaticAPI.Code, recStaticAPI.Body.String())
+	}
+
+	// SPA site with TrustedProxies=["10.0.0.0/8"] and MaxBodyBytes=32
+	rtProxy, err := NewServerRuntime(Config{
+		RootDir:        staticRoot,
+		SPAMode:        true,
+		Quiet:          true,
+		TrustedProxies: []string{"10.0.0.0/8"},
+		MaxBodyBytes:   32,
+		ProxyRules:     []string{"/upload=" + upstreamSafe.URL},
+		RatePerSec:     1,
+		RateBurst:      1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtProxy.Close()
+
+	// Untrusted direct client (203.0.113.9) attempting to spoof X-Forwarded-For / X-Real-IP is stripped!
+	reqSpoof := httptest.NewRequest(http.MethodPost, "http://example.com/upload", strings.NewReader("hello"))
+	reqSpoof.RemoteAddr = "203.0.113.9:54321"
+	reqSpoof.Header.Set("X-Forwarded-For", "1.2.3.4")
+	reqSpoof.Header.Set("X-Real-IP", "1.2.3.4")
+	recSpoof := httptest.NewRecorder()
+	rtProxy.Handler.ServeHTTP(recSpoof, reqSpoof)
+	if recSpoof.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", recSpoof.Code)
+	}
+	if seenRealIP != "203.0.113.9" || strings.Contains(seenXFF, "1.2.3.4") {
+		t.Fatalf("untrusted XFF/X-Real-IP leaked upstream: real=%q xff=%q", seenRealIP, seenXFF)
+	}
+
+	// Trusted L7 proxy (10.1.2.3) forwarding real client 198.51.100.77 is preserved!
+	reqTrusted := httptest.NewRequest(http.MethodPost, "http://example.com/upload", strings.NewReader("ok"))
+	reqTrusted.RemoteAddr = "10.1.2.3:44321"
+	reqTrusted.Header.Set("X-Forwarded-For", "198.51.100.77")
+	reqTrusted.Header.Set("X-Real-IP", "198.51.100.77")
+	recTrusted := httptest.NewRecorder()
+	rtProxy.Handler.ServeHTTP(recTrusted, reqTrusted)
+	if recTrusted.Code != http.StatusOK || seenRealIP != "198.51.100.77" {
+		t.Fatalf("trusted proxy header not preserved: code=%d real=%q", recTrusted.Code, seenRealIP)
+	}
+
+	// Oversized request body (> 32 bytes) from fresh IP returns 413 Request Entity Too Large!
+	reqTooBig := httptest.NewRequest(http.MethodPost, "http://example.com/upload", strings.NewReader(strings.Repeat("x", 128)))
+	reqTooBig.RemoteAddr = "198.51.100.88:12345"
+	recTooBig := httptest.NewRecorder()
+	rtProxy.Handler.ServeHTTP(recTooBig, reqTooBig)
+	if recTooBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large, got %d", recTooBig.Code)
+	}
+}

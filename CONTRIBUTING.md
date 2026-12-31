@@ -39,7 +39,3 @@ make install
 - Content-Security-Policy (`CSP`) nonce support for inline `window.__ENV__` injection
 - Framework deployment guides (Vite, React Router, Next.js static export, Astro, SvelteKit, Angular)
 - Package manager manifests (Homebrew, Nix flake, Winget, AUR)
-
----
-
-**Prepared by: Lwanga Nyambare**

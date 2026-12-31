@@ -24,7 +24,3 @@
 Please **do not** report security vulnerabilities through public GitHub issues.
 
 Instead, report vulnerabilities privately via **GitHub Private Vulnerability Reporting** (`Security` tab -> `Report a vulnerability`) on this repository. You will receive an acknowledgement within **48 hours** and a coordinated patch & advisory timeline.
-
----
-
-**Prepared by: Lwanga Nyambare**

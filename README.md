@@ -25,10 +25,10 @@
 | **Pre-compressed `.br` + `.zst` + `.gz` build & zero-CPU serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
 | **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE, prefix strip & `Host` SNI)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`, `-proxy-strip`)** |
-| **Zero-dependency live browser auto-reload & 1-command trusted local HTTPS (`zerven trust`)** | Needs external tools + OpenSSL / `mkcert` | `45 MB` binary (`200+` deps) | **Built-in (`-watch`, `-https`, `zerven trust`)** |
+| **Live browser auto-reload & OS-trusted local HTTPS (`zerven trust`)** | Needs external tools + OpenSSL / `mkcert` | `45 MB` binary (`200+` deps) | **Built-in (`-watch`, `-https`, `zerven trust`)** |
 | **Declarative JSON config, multi-domain virtual hosts (`"sites"`), `SIGHUP` reload & `systemd` generator** | Custom `nginx.conf` DSL | `Caddyfile` / JSON | **Built-in (`-config`, `zerven validate`, `zerven service`)** |
-| **1-command `nginx.conf` converter & zero-dependency PBKDF2 HTTP Basic Auth** | Needs `apache2-utils` (`htpasswd`) | Manual rewrite | **Built-in (`zerven from-nginx`, `zerven hash-password`)** |
-| **1-command 0-CVE `FROM scratch` project scaffolder (Vite / Next / Astro / CRA / Angular)** | No | No | **Built-in (`zerven init`)** |
+| **4-state `nginx.conf` migration auditor & 600k-iter PBKDF2 HTTP Basic Auth** | Needs `apache2-utils` (`htpasswd`) | Manual rewrite | **Built-in (`zerven from-nginx`, `zerven hash-password`)** |
+| **`FROM scratch` project scaffolder (Vite / Next / Astro / CRA / Angular)** | No | No | **Built-in (`zerven init`)** |
 | **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
 
 ### Positioning: When to Use `zerven` vs. Traefik / Envoy vs. Standalone NGINX
@@ -42,8 +42,9 @@
 ### When to Stay on NGINX or Caddy & Known Limitations
 
 - **Automatic public Let's Encrypt / ACME issuance:** Stay on **Caddy** if you want the web server itself to obtain public ACME certificates without Certbot or an edge proxy. `zerven` terminates TLS via PEM files (`-tls-cert` / `-tls-key` with automatic hot-reload on renewal) or runs behind an ingress/CDN that terminates public TLS.
-- **Dynamic modules, scripting, FastCGI & disk proxy caching:** Stay on **NGINX** if you need `load_module`, Lua/OpenResty, `njs`, PHP-FPM `fastcgi_pass`, `proxy_cache` upstream disk caching, outbound forward proxying, or HTTP/3 QUIC (`zerven` uses Go stdlib `net/http` HTTP/1.1 & HTTP/2). `zerven from-nginx -strict` flags every one of these directives for manual review rather than silently dropping them.
-- **Maturity trade-off:** `zerven` is a younger, narrower codebase than NGINX. Its security posture comes from removing entire attack surfaces (`FROM scratch` with `0` OS packages and no shell, `0` third-party Go modules, Go stdlib `net/http` + `crypto/tls`, `-race` CI tests, native `testing.F` fuzz targets, `govulncheck`, and Trivy 0-CVE gates).
+- **Dynamic modules, scripting, FastCGI & disk proxy caching:** Stay on **NGINX** or **OpenResty** if you need `load_module`, Lua/OpenResty, `njs`, PHP-FPM `fastcgi_pass`, `proxy_cache` upstream disk caching, outbound forward proxying, or HTTP/3 QUIC (`zerven` uses Go stdlib `net/http` HTTP/1.1 & HTTP/2). `zerven from-nginx -strict` flags unsupported directives for manual review rather than silently dropping them.
+- **Custom middleware boundary:** Common middleware (rate limiting, Basic Auth, regex rewrites, CORS, security headers, and compression) is built in and configured declaratively. Custom business logic runs in your own upstream process over HTTP. `zerven` does not load in-process plugins or run embedded scripts inside the server; if you need Lua-level programmability inside the server, stay on NGINX or OpenResty.
+- **Maturity trade-off:** `zerven` is a younger, narrower codebase than NGINX. Its security posture comes from removing unneeded components (`FROM scratch` with `0` OS packages and no shell, `0` third-party Go modules, Go stdlib `net/http` + `crypto/tls`, `-race` CI tests, native `testing.F` fuzz targets, `govulncheck`, and automated Trivy container scans in CI).
 
 ---
 
@@ -105,19 +106,19 @@ zerven ./dist -spa -port 3000 \
 # 5. Self-contained container health probe (works inside FROM scratch without curl!)
 zerven -probe http://127.0.0.1:3000/healthz
 
-# 6. Auto-detect Vite / Next.js / Astro / CRA / Angular & generate a 0-CVE FROM scratch Dockerfile + zerven.json
+# 6. Auto-detect Vite / Next.js / Astro / CRA / Angular & generate a FROM scratch Dockerfile + zerven.json
 zerven init
 
-# 7. Local & LAN developer superpowers: 1-time trusted HTTPS padlock + live browser auto-reload (-watch) + staging API proxy
+# 7. Local & LAN developer HTTPS + live browser auto-reload (-watch) + staging API proxy
 zerven trust
 zerven ./dist -spa -watch -https -port 3000 -proxy 'strip:/api/=https://api.staging.example.com'
 
-# 8. Linux VM migration & operations: convert existing nginx.conf -> zerven.json, validate & install systemd unit
+# 8. Linux VM migration & operations: audit nginx.conf -> zerven.json, validate & install systemd unit
 zerven from-nginx /etc/nginx/sites-enabled/*.conf -out /etc/zerven/zerven.json
-zerven validate -config /etc/zerven/zerven.json
+sudo zerven validate -config /etc/zerven/zerven.json
 sudo zerven service -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd/system/zerven.service
 
-# 9. Zero-dependency salted PBKDF2-SHA256 HTTP Basic Auth for staging sites or /admin/ routes
+# 9. Salted 600k-iteration PBKDF2-SHA256 HTTP Basic Auth for staging sites or /admin/ routes
 HASH=$(ZERVEN_PASSWORD='change-me' zerven hash-password admin)
 zerven ./dist -spa -basic-auth "/admin/=${HASH}" -port 3000
 ```
@@ -143,13 +144,14 @@ working directory. An explicit flag wins regardless of argument order. Passing
 
 Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
 `log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
-`lb-health-interval`, `rewrite`, `basic-auth`, `rate`, `burst`, `trust-proxy`, `env-prefix`,
-`env-global`, `debug-headers`, `watch`, `https`, `tls-cert`, `tls-key`, and `sites`.
-Use string arrays for `immutable`, `proxy`, `rewrite`, and `basic-auth`, a duration string for
+`lb-health-interval`, `rewrite`, `basic-auth`, `rate`, `burst`, `trust-proxy`,
+`trusted-proxies`, `max-body-bytes`, `env-prefix`, `env-global`, `debug-headers`,
+`watch`, `https`, `tls-cert`, `tls-key`, and `sites`.
+Use string arrays for `immutable`, `proxy`, `rewrite`, `basic-auth`, and `trusted-proxies`, a duration string for
 `lb-health-interval`, and an optional `"sites": { "app.example.com": { ... }, "*.example.com": { ... } }`
-map for multi-domain virtual hosting (with SNI & automatic PEM renewal hot-reloading).
-Send `SIGHUP` (`systemctl reload zerven`) to atomically hot-reload `zerven.json` with zero
-dropped connections, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
+map for multi-domain virtual hosting (with deterministic SNI & PEM renewal reloading).
+In `-spa` mode, unproxied `/api` and `/api/*` requests return `404` rather than `index.html` so misconfigured API routes fail visibly (plain static mode without `-spa` serves a static `/api/` directory normally).
+Send `SIGHUP` (`systemctl reload zerven`) to swap `zerven.json` atomically while draining in-flight requests on the previous runtime, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
 to pre-validate edits. Listener bind address/port (`-port`, `-addr`) and one-shot commands
 (`init`, `trust`, `untrust`, `validate`, `service`, `from-nginx`, `hash-password`,
 `-precompress`, `-probe`) remain command-line flags. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)** for full VM recipes.
@@ -173,14 +175,14 @@ Startup messages keep their usual text format.
 
 - **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
 - **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) and clears static-server socket write deadlines on proxied streams so long-lived connections never drop at 60s.
-- **Spoofing-Safe `X-Forwarded-Proto`, `X-Forwarded-Host` & Upstream `Host`/SNI Alignment:** Automatically aligns the outbound `Host` header with the upstream target host (so Cloudflare, AWS API Gateway, Vercel, and multi-tenant HTTPS upstreams never reject requests with `403`/`421`) while preserving the client host in `X-Forwarded-Host` and deriving `X-Forwarded-Proto` (`http` / `https`) from the live connection (`-trust-proxy` preserves outer L7 ingress headers).
+- **Spoofing-Safe `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP` & Upstream `Host`/SNI Alignment:** Aligns the outbound `Host` header with the upstream target host while preserving the client host in `X-Forwarded-Host`, setting `X-Real-IP` to the peer address, and deriving `X-Forwarded-Proto` (`http` / `https`) from the live connection. Pass `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` (or `-trust-proxy` inside isolated cluster pods) to accept upstream proxy headers only from trusted L7 hops, and `-max-body-bytes` to cap proxied request bodies.
 - **Optional Path-Prefix Stripping (`-proxy-strip` or `strip:`):** Pass `-proxy-strip` globally (or prefix an individual rule with `strip:/api/=https://api.example.com`) to rewrite `/api/users?page=2` → `/users?page=2` upstream (Nginx trailing-slash `proxy_pass` behavior).
-- **Active Health Checks & Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover on idempotent requests, and background `-lb-health-path /healthz` probes.
+- **Active Health Checks & Safe Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover strictly on bodyless idempotent requests before any response byte is written, and background `-lb-health-path /healthz` probes.
 
-### Live browser reload (`-watch`) & zero-warning local HTTPS (`-https` + `zerven trust`)
+### Live browser reload (`-watch`) & OS-trusted local HTTPS (`-https` + `zerven trust`)
 
-- **`zerven ./docs -watch`** watches the served directory using pure-stdlib file `mtime`/size fingerprinting and injects a tiny RAM-only Server-Sent Events (`/__zerven_reload`) listener into HTML responses (zero disk writes, zero `fsnotify` dependencies), refreshing open browser tabs automatically on save.
-- **`zerven trust` + `zerven ./dist -spa -https`** creates a unique per-machine local Root CA (`~/.zerven/ca-cert.pem`, `0600` private key) and installs it into your OS/browser trust store once (`zerven untrust` removes it)—so every future `-https` session mints a fresh 30-day **ECDSA P-256** leaf certificate in RAM covering `localhost`, `*.localhost`, `127.0.0.1`, `::1`, and active LAN Wi-Fi IPs with a **trusted browser padlock and zero `mkcert`/`openssl` dependencies** (falling back automatically to 100% RAM-only inside read-only `FROM scratch` containers).
+- **`zerven ./docs -watch`** watches the served directory using pure-stdlib file `mtime`/size fingerprinting and injects a RAM-only Server-Sent Events (`/__zerven_reload`) listener into HTML responses (no disk writes, no `fsnotify` dependency), refreshing open browser tabs on save.
+- **`zerven trust` + `zerven ./dist -spa -https`** creates a unique per-machine local Root CA (`~/.zerven/ca-cert.pem`, `0600` private key) and installs it into the OS trust store (`zerven untrust` removes it)—so `-https` sessions mint a 30-day **ECDSA P-256** leaf certificate in RAM covering `localhost`, `*.localhost`, `127.0.0.1`, `::1`, and active LAN Wi-Fi IPs for Chrome, Safari, Edge, Brave, and `curl` (note: Firefox uses its own NSS trust database unless `security.enterprise_roots.enabled` is enabled). Inside read-only `FROM scratch` containers, `-https` falls back automatically to an ephemeral RAM-only CA.
 
 ---
 
@@ -249,8 +251,3 @@ go test -fuzz=FuzzConvertNginxString -fuzztime=10s ./...
 - Licensed under the **[Apache License 2.0](LICENSE)**.
 - Security policy and vulnerability reporting: **[SECURITY.md](SECURITY.md)**.
 - Contribution guidelines: **[CONTRIBUTING.md](CONTRIBUTING.md)**.
-
----
-
-**Author Block & Attribution**  
-**Prepared by: Lwanga Nyambare**

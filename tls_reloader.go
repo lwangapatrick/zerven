@@ -4,8 +4,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +19,9 @@ const defaultTLSReloadCheckInterval = 5 * time.Second
 
 // CertReloader caches a PEM TLS keypair in memory and transparently reloads it
 // whenever the underlying certificate or private key file changes on disk
-// (e.g. after Certbot / ACME renewal on a Linux VM), without restarting zerven.
+// (e.g. after Certbot / ACME renewal on a Linux VM), with automatic fallback to
+// systemd's `$CREDENTIALS_DIRECTORY` when `0600 root:root` keys are supplied via
+// `LoadCredential=` to an unprivileged `DynamicUser=yes` service.
 type CertReloader struct {
 	certPath      string
 	keyPath       string
@@ -51,14 +56,44 @@ func NewCertReloader(certPath, keyPath string, checkInterval time.Duration) (*Ce
 	return cr, nil
 }
 
-func (cr *CertReloader) reloadNow(initial bool) error {
-	cInfo, err := os.Stat(cr.certPath)
-	if err != nil {
-		return fmt.Errorf("stat tls-cert %q: %w", cr.certPath, err)
+// resolveReadableTLSPath checks whether `origPath` can be opened directly; if
+// direct access fails with `ErrPermission` or `ErrNotExist` and systemd's
+// `CREDENTIALS_DIRECTORY` holds a matching `LoadCredential=` copy, it returns
+// that credential file path instead.
+func resolveReadableTLSPath(origPath string) (string, os.FileInfo, error) {
+	if f, err := os.Open(origPath); err == nil {
+		fi, stErr := f.Stat()
+		_ = f.Close()
+		if stErr == nil {
+			return origPath, fi, nil
+		}
+	} else if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+		if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
+			cand := filepath.Join(credDir, systemdCredentialID(origPath))
+			if f2, cErr := os.Open(cand); cErr == nil {
+				fi2, stErr2 := f2.Stat()
+				_ = f2.Close()
+				if stErr2 == nil {
+					return cand, fi2, nil
+				}
+			}
+		}
+		return "", nil, err
+	} else {
+		return "", nil, err
 	}
-	kInfo, err := os.Stat(cr.keyPath)
+	fi, err := os.Stat(origPath)
+	return origPath, fi, err
+}
+
+func (cr *CertReloader) reloadNow(initial bool) error {
+	resolvedCert, cInfo, err := resolveReadableTLSPath(cr.certPath)
 	if err != nil {
-		return fmt.Errorf("stat tls-key %q: %w", cr.keyPath, err)
+		return fmt.Errorf("open tls-cert %q: %w", cr.certPath, err)
+	}
+	resolvedKey, kInfo, err := resolveReadableTLSPath(cr.keyPath)
+	if err != nil {
+		return fmt.Errorf("open tls-key %q: %w", cr.keyPath, err)
 	}
 
 	cMod, cSize := cInfo.ModTime().UnixNano(), cInfo.Size()
@@ -74,7 +109,7 @@ func (cr *CertReloader) reloadNow(initial bool) error {
 		}
 	}
 
-	pair, err := tls.LoadX509KeyPair(cr.certPath, cr.keyPath)
+	pair, err := tls.LoadX509KeyPair(resolvedCert, resolvedKey)
 	if err != nil {
 		cr.nextCheckNano.Store(time.Now().Add(cr.checkInterval).UnixNano())
 		return fmt.Errorf("load TLS keypair (%q, %q): %w", cr.certPath, cr.keyPath, err)
@@ -108,7 +143,7 @@ func (cr *CertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate
 
 // MultiCertSelector dispatches TLS handshakes by SNI (`ClientHelloInfo.ServerName`)
 // across per-vhost `CertReloader`s (exact host, then single-label `*.domain` wildcard)
-// with fallback to a default `CertReloader`.
+// with deterministic fallback to the top-level or lexicographically first site certificate.
 type MultiCertSelector struct {
 	defaultCert *CertReloader
 	exact       map[string]*CertReloader
@@ -132,7 +167,14 @@ func BuildMultiCertSelector(cfg Config, checkInterval time.Duration) (*MultiCert
 		sel.defaultCert = cr
 	}
 
-	for rawHost, siteCfg := range cfg.Sites {
+	sortedHosts := make([]string, 0, len(cfg.Sites))
+	for rawHost := range cfg.Sites {
+		sortedHosts = append(sortedHosts, rawHost)
+	}
+	sort.Strings(sortedHosts)
+
+	for _, rawHost := range sortedHosts {
+		siteCfg := cfg.Sites[rawHost]
 		if (siteCfg.TLSCert == "") != (siteCfg.TLSKey == "") {
 			return nil, fmt.Errorf("site %q: tls-cert and tls-key must both be provided together", rawHost)
 		}

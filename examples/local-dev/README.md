@@ -9,7 +9,3 @@ zerven trust
 # 2. Launch with RAM-injected env vars, live reload & trusted local/LAN HTTPS
 PUBLIC_API_URL=/api zerven -config examples/local-dev/zerven.json -port 3000
 ```
-
----
-
-**Prepared by: Lwanga Nyambare**
