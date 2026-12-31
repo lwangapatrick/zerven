@@ -7,7 +7,7 @@
 [![Third-Party Dependencies: 0](https://img.shields.io/badge/dependencies-0%20(100%25%20Go%20stdlib)-brightgreen.svg)](go.mod)
 [![Container Runtime: FROM scratch](https://img.shields.io/badge/container-FROM%20scratch%20(0%20OS)-0db7ed.svg)](Dockerfile)
 
-**`zerven`** *(pronounced `ZUR-ven`)* is a single-binary (`CGO_ENABLED=0`), 100% pure Go standard-library HTTP static and Single-Page Application (SPA) server built for **0-CVE `FROM scratch` containers** and fast local CLI workflows.
+**`zerven`** *(pronounced `ZUR-ven`)* is a single-binary (`CGO_ENABLED=0`), 100% pure Go standard-library HTTP server that replaces **standalone NGINX** for serving static sites, Single-Page Applications (SPAs), and `/api/` reverse-proxy routes—inside **`FROM scratch` containers** behind your existing ingress (Traefik, Envoy, Cloudflare, or AWS ALB) or directly on **Linux VMs, bare-metal servers, and local laptops**. It is **not** a Kubernetes Ingress controller.
 
 - **0 Third-Party Dependencies:** `go.mod` has **zero `require` lines** (enforced in CI).
 - **0 Operating System Packages:** Runs directly inside `FROM scratch` as non-root `65532:65532` with `readOnlyRootFilesystem: true`—no Alpine, no `libc`/`musl`, no OpenSSL/PCRE/zlib C shared libraries, and no `/bin/sh`.
@@ -35,9 +35,15 @@
 
 `zerven` replaces **standalone NGINX**—not cluster-wide Kubernetes Ingress controllers:
 
-- **Inside Containers Behind Traefik, Envoy, Cloudflare, or AWS ALB (Ideal):** Use Traefik or Envoy Gateway at the Kubernetes cluster edge, and run `zerven` **inside your frontend/SPA pods** instead of `nginx:alpine` to eliminate OS/C-library CVE churn, `/bin/sh` entrypoints, and rotated-chunk white screens.
-- **On Linux VMs, Bare-Metal Servers & Local Dev Laptops (Ideal):** Drop in a single `3.4 MB` static binary (`zerven -config zerven.json`) to serve multiple virtual-hosted domains (`"sites"`), auto-reload renewed Certbot Let's Encrypt certificates without restarts, validate & hot-reload routes via `SIGHUP` (`zerven validate && systemctl reload zerven`), and reverse-proxy `/api/` backends without 45 lines of `nginx.conf` boilerplate. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)**.
-- **Explicit Non-Goals:** `zerven` is intentionally **not** a dynamic Kubernetes CRD Ingress controller (use Traefik / Envoy Gateway) and **not** an outbound forward HTTP proxy (use Squid / Envoy). Keeping scope tight preserves `zerven`'s `0`-dependency, `100%` Go stdlib security guarantee.
+- **Inside Containers Behind Traefik, Envoy, Cloudflare, or AWS ALB (Ideal):** Use Traefik or Envoy Gateway at the Kubernetes cluster edge, and run `zerven` **inside your frontend/SPA pods** instead of `nginx:alpine` to eliminate OS/C-library CVE churn, `/bin/sh` entrypoints, and rotated-chunk white screens. *(Example: **[examples/Dockerfile.spa](examples/Dockerfile.spa)**)*
+- **On Linux VMs & Bare-Metal Servers (Ideal):** Drop in a single static binary or `.deb`/`.rpm` package (`zerven -config zerven.json`) to serve multiple virtual-hosted domains (`"sites"`), auto-reload renewed Certbot Let's Encrypt certificates without restarts, validate & hot-reload routes via `SIGHUP` (`zerven validate && systemctl reload zerven`), and audit/convert existing NGINX configs (`zerven from-nginx`). *(Example: **[examples/vm-systemd-vhosts/](examples/vm-systemd-vhosts/README.md)** & **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)**)*
+- **Local & LAN Mobile Development (Ideal):** Run `zerven trust` once for a trusted browser padlock across `localhost` and Wi-Fi LAN IPs (`-https`) with zero-dependency SSE live reload (`-watch`). *(Example: **[examples/local-dev/](examples/local-dev/README.md)**)*
+
+### When to Stay on NGINX or Caddy & Known Limitations
+
+- **Automatic public Let's Encrypt / ACME issuance:** Stay on **Caddy** if you want the web server itself to obtain public ACME certificates without Certbot or an edge proxy. `zerven` terminates TLS via PEM files (`-tls-cert` / `-tls-key` with automatic hot-reload on renewal) or runs behind an ingress/CDN that terminates public TLS.
+- **Dynamic modules, scripting, FastCGI & disk proxy caching:** Stay on **NGINX** if you need `load_module`, Lua/OpenResty, `njs`, PHP-FPM `fastcgi_pass`, `proxy_cache` upstream disk caching, outbound forward proxying, or HTTP/3 QUIC (`zerven` uses Go stdlib `net/http` HTTP/1.1 & HTTP/2). `zerven from-nginx -strict` flags every one of these directives for manual review rather than silently dropping them.
+- **Maturity trade-off:** `zerven` is a younger, narrower codebase than NGINX. Its security posture comes from removing entire attack surfaces (`FROM scratch` with `0` OS packages and no shell, `0` third-party Go modules, Go stdlib `net/http` + `crypto/tls`, `-race` CI tests, native `testing.F` fuzz targets, `govulncheck`, and Trivy 0-CVE gates).
 
 ---
 
@@ -208,14 +214,18 @@ ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8
 
 ## 4. Supply-Chain Verification & Reproducible Benchmarks
 
-| Metric (SPA + `/api/` Reverse Proxy + TLS) | `nginx:alpine` | `Caddy` | **`zerven` (`FROM scratch`)** |
-| :--- | :--- | :--- | :--- |
-| **Container image size (compressed / unpacked)** | `~18 MB` / `~48 MB` | `~20 MB` / `~52 MB` | **`~3.4 MB` / `~8.0 MB`** |
-| **OS packages & shell surface** | `43+` Alpine pkgs + `/bin/sh` | `40+` Alpine pkgs | **`0` OS pkgs, no `/bin/sh`** |
-| **Third-party library dependencies** | `openssl`, `pcre2`, `zlib`, `musl` | `200+` Go modules | **`0` (`100%` Go stdlib)** |
-| **Live idle memory (RSS)** | `~10 MB` | `~38 MB` | **`~8–12 MB`** |
-| **Config lines for SPA + WS/SSE `/api/` + TLS** | `~54 lines` (`nginx.conf`) | `~16 lines` | **`~12 lines` (`zerven.json`)** |
-| **Pre-compressed asset throughput (Apple Silicon, `ab -c 64 -k`)** | `~45k–55k req/s` | `~35k–45k req/s` | **`~49,000 req/s` (`p50=1ms`, `p99=5ms`)** |
+`zerven`'s primary case is **operational footprint & supply-chain reduction** (`FROM scratch`, `0` OS packages, `0` third-party Go modules), backed by reproducible measurements you can rerun on your own hardware:
+
+| Verified `zerven` Property (Measured via `./benchmarks/shootout.sh`) | Measured Result | How to Reproduce |
+| :--- | :--- | :--- |
+| **Third-party Go module dependencies** | **`0`** (`go.mod` has `0` `require` lines) | `cat go.mod` |
+| **OS packages & shell in container image** | **`0`** (`FROM scratch`, `USER 65532:65532`, no `/bin/sh`) | `docker build -t zerven:check .` + Trivy scan |
+| **Release archive / unpacked static binary (`darwin/arm64`, Go 1.27)** | **`~3.4 MB`** `.tar.gz` / **`~8.0 MB`** stripped binary | `./benchmarks/shootout.sh` |
+| **Cold-start time to first `200 OK` (`/healthz`)** | **`< 15 ms`** (Apple Silicon loopback) | `./benchmarks/shootout.sh` |
+| **Live memory footprint (idle RSS)** | **`~8–12 MB`** | `./benchmarks/shootout.sh` |
+| **Keep-alive pre-compressed asset serving (`ab -n 20000 -c 64 -k`, Apple M-series)** | **`~49,000 req/s`** (`p50=1ms`, `p95=4ms`, `p99=5ms`) | `./benchmarks/shootout.sh` |
+
+*(Note: Multi-worker C `nginx` will often win raw synthetic single-file throughput benchmarks; run `./benchmarks/shootout.sh --compare-docker` with Docker running to compare `zerven`, `nginx:alpine`, and `caddy:alpine` image sizes and latency side-by-side on your own machine.)*
 
 Every official `ghcr.io/lwangapatrick/zerven` multi-arch `FROM scratch` release image carries a cryptographic **SLSA Build Provenance Attestation** verifiable with the GitHub CLI:
 
@@ -223,10 +233,12 @@ Every official `ghcr.io/lwangapatrick/zerven` multi-arch `FROM scratch` release 
 gh attestation verify oci://ghcr.io/lwangapatrick/zerven:latest --owner lwangapatrick
 ```
 
-Reproduce binary size, idle RSS memory, keep-alive throughput, and zero-allocation microbenchmarks locally anytime:
+Run the reproducible benchmark protocol, race-detector suite, and native Go stdlib fuzzers locally anytime:
 
 ```bash
 ./benchmarks/shootout.sh
+go test -race ./...
+go test -fuzz=FuzzConvertNginxString -fuzztime=10s ./...
 ```
 
 ---

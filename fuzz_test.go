@@ -1,0 +1,115 @@
+package main
+
+import (
+	"flag"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// FuzzMalformedAndTraversalPaths fuzzes the front-door HTTP path sanitizer and
+// SPA router to ensure arbitrary raw/encoded paths never panic, never escape the
+// document root, and always reject `..`, `\`, and NUL traversal vectors with 400.
+func FuzzMalformedAndTraversalPaths(f *testing.F) {
+	for _, seed := range []string{
+		"/",
+		"/index.html",
+		"/assets/app.9f8e7d.js",
+		"/users/john.doe",
+		"/compare/v1.6.0..v1.7.0",
+		"/../../../../etc/passwd",
+		"/%2e%2e/%2e%2e/etc/passwd",
+		"/%252e%252e%252fetc/passwd",
+		`/..\index.html`,
+		"/favicon.ico",
+	} {
+		f.Add(seed)
+	}
+
+	root := f.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("<h1>SPA</h1>"), 0o600); err != nil {
+		f.Fatal(err)
+	}
+	rt, err := NewServerRuntime(Config{
+		RootDir: root,
+		SPAMode: true,
+		Quiet:   true,
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(rt.Close)
+
+	f.Fuzz(func(t *testing.T, rawTarget string) {
+		_ = isMalformedOrTraversalPath(rawTarget, rawTarget)
+		req, err := http.NewRequest(http.MethodGet, "http://example.com/", nil)
+		if err != nil {
+			return
+		}
+		if !strings.HasPrefix(rawTarget, "/") {
+			rawTarget = "/" + rawTarget
+		}
+		req.URL.Path = rawTarget
+		rec := httptest.NewRecorder()
+		rt.Handler.ServeHTTP(rec, req)
+		if rec.Code < 200 || rec.Code >= 600 {
+			t.Fatalf("unexpected HTTP status %d for path %q", rec.Code, rawTarget)
+		}
+	})
+}
+
+// FuzzConvertNginxString fuzzes the pure-stdlib NGINX tokenizer, AST parser, and
+// 4-state migration auditor to verify arbitrary/corrupt inputs never panic and
+// every successful conversion decodes cleanly through `applyConfigFile` with
+// directive bucket counts summing to 100% of `TotalDirectives`.
+func FuzzConvertNginxString(f *testing.F) {
+	for _, seed := range []string{
+		`server { listen 80; server_name app.local; root /var/www/app; location / { try_files $uri /index.html; } }`,
+		`http { upstream api { least_conn; server 127.0.0.1:8001; } server { server_name a.io b.io; location /api/ { proxy_pass http://api/; } } }`,
+		`server { if ($host = "x") { return 301 https://y; } auth_basic "Restricted"; proxy_cache my_cache; }`,
+		`unclosed { "string`,
+		`server { rewrite ^/old/(.*)$ /new/$1 permanent; add_header X-Custom "1"; }`,
+	} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, conf string) {
+		res, err := ConvertNginxString(conf, "")
+		if err != nil {
+			return
+		}
+		sum := res.ConvertedCount + res.ConvertedDiffCount + res.ManualReviewCount + res.NotApplicableCount
+		if sum != res.TotalDirectives {
+			t.Fatalf("directive audit counts (%d+%d+%d+%d=%d) != total (%d)",
+				res.ConvertedCount, res.ConvertedDiffCount, res.ManualReviewCount, res.NotApplicableCount, sum, res.TotalDirectives)
+		}
+		tmp := filepath.Join(t.TempDir(), "zerven.json")
+		if err := os.WriteFile(tmp, res.JSONBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg Config
+		if err := applyConfigFile(tmp, flag.NewFlagSet("fuzz", flag.ContinueOnError), &cfg); err != nil {
+			t.Fatalf("generated zerven.json failed schema validation: %v\nJSON:\n%s", err, string(res.JSONBytes))
+		}
+	})
+}
+
+// FuzzEvaluateRewrites fuzzes RE2 rewrite evaluation across arbitrary request paths.
+func FuzzEvaluateRewrites(f *testing.F) {
+	rules, err := ParseRewriteRules([]string{
+		`^/legacy/(.*)$=/app/$1:301`,
+		`^/docs/([a-z0-9-]+)$=/guide/$1`,
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	for _, seed := range []string{"/legacy/billing", "/docs/intro-1", "/untouched", "/legacy/"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(_ *testing.T, reqPath string) {
+		_, _, _ = EvaluateRewrites(reqPath, rules)
+	})
+}

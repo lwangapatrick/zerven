@@ -2,14 +2,17 @@
 
 `zerven` replaces **standalone NGINX** for static sites, Single-Page Applications (SPAs), and multi-domain `/api/` reverse-proxy gateways—collapsing 45+ lines of fragile `nginx.conf` directives into a single `3.4 MB` zero-dependency binary and ~10 lines of `zerven.json`.
 
-### 10-Second Automated Conversion (`zerven from-nginx`)
+### 10-Second Automated Conversion & Zero-Silent-Drop Audit (`zerven from-nginx`)
 
-Translate your existing standalone `/etc/nginx/sites-enabled/*.conf` files automatically and validate the generated `zerven.json` in two commands:
+`zerven from-nginx` accounts for **every directive** in your NGINX configuration across four explicit states—**`CONVERTED`**, **`CONVERTED WITH DIFFERENCE`**, **`MANUAL REVIEW`**, and **`NOT APPLICABLE`**—and verifies the four counts add up to `100%` of directives found so nothing is ever silently dropped:
 
 ```bash
-zerven from-nginx /etc/nginx/sites-enabled/*.conf -out /etc/zerven/zerven.json
+# Audit & generate zerven.json (pass -strict in CI to fail with exit code 2 if any MANUAL REVIEW items exist)
+zerven from-nginx -strict -out /etc/zerven/zerven.json /etc/nginx/sites-enabled/*.conf
 zerven validate -config /etc/zerven/zerven.json
 ```
+
+**Flagged for `MANUAL REVIEW` (never silently ignored):** dynamic modules (`load_module`), embedded scripting (`lua_*`, `js_*`, `perl`), `if` / `map` / `geo` control flow, access-control & auth rules (`auth_basic` → use `zerven hash-password` + `"basic-auth"`, `auth_request`, `allow`/`deny`, mTLS), response disk caching (`proxy_cache*`), FastCGI/uWSGI/gRPC (`fastcgi_pass`), sticky upstream sessions (`ip_hash`, `sticky`), custom response/upstream headers, and any unrecognized NGINX directive.
 
 ---
 

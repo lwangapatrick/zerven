@@ -1,0 +1,26 @@
+{
+  "log-format": "json",
+  "rate": 30,
+  "burst": 60,
+  "lb-strategy": "least-conn",
+  "sites": {
+    "app.example.com": {
+      "root": "/var/www/app/dist",
+      "spa": true,
+      "env-prefix": "PUBLIC_",
+      "tls-cert": "/etc/letsencrypt/live/app.example.com/fullchain.pem",
+      "tls-key": "/etc/letsencrypt/live/app.example.com/privkey.pem",
+      "proxy": ["strip:/api/=http://127.0.0.1:8001,http://127.0.0.1:8002"]
+    },
+    "docs.example.com": {
+      "root": "/var/www/docs",
+      "tls-cert": "/etc/letsencrypt/live/docs.example.com/fullchain.pem",
+      "tls-key": "/etc/letsencrypt/live/docs.example.com/privkey.pem"
+    },
+    "api.example.com": {
+      "tls-cert": "/etc/letsencrypt/live/api.example.com/fullchain.pem",
+      "tls-key": "/etc/letsencrypt/live/api.example.com/privkey.pem",
+      "proxy": ["/=http://127.0.0.1:9000"]
+    }
+  }
+}
