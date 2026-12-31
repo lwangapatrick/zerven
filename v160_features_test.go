@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -244,6 +245,123 @@ func TestLinuxPackagingDefaultConfigValidates(t *testing.T) {
 		var cfg Config
 		if err := applyConfigFile(relPath, flag.NewFlagSet("pkg", flag.ContinueOnError), &cfg); err != nil {
 			t.Fatalf("%s failed schema decode: %v", relPath, err)
+		}
+	}
+}
+
+func TestUbuntuAndCertbotNginxLayoutZeroFalsePositives(t *testing.T) {
+	etcNginx := t.TempDir()
+	for _, sub := range []string{"modules-enabled", "conf.d", "sites-enabled", "letsencrypt"} {
+		if err := os.MkdirAll(filepath.Join(etcNginx, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(etcNginx, "proxy_params"), []byte(`
+proxy_set_header Host $http_host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	optsSSL := filepath.Join(etcNginx, "letsencrypt", "options-ssl-nginx.conf")
+	if err := os.WriteFile(optsSSL, []byte(`
+ssl_session_cache shared:le_nginx_SSL:10m;
+ssl_session_timeout 1440m;
+ssl_session_tickets off;
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_prefer_server_ciphers off;
+ssl_ciphers "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256";
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siteConf := fmt.Sprintf(`
+server {
+    server_name portal.example.com;
+    root /var/www/portal/dist;
+    location /api/ {
+        proxy_pass http://127.0.0.1:8001/;
+        include proxy_params;
+    }
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+    listen 443 ssl;
+    ssl_certificate /etc/letsencrypt/live/portal.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/portal.example.com/privkey.pem;
+    include %s;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+}
+server {
+    if ($host = portal.example.com) {
+        return 301 https://$host$request_uri;
+    }
+    listen 80;
+    listen [::]:80;
+    server_name portal.example.com;
+    return 404;
+}
+`, optsSSL)
+	if err := os.WriteFile(filepath.Join(etcNginx, "sites-enabled", "portal"), []byte(siteConf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootConf := filepath.Join(etcNginx, "nginx.conf")
+	if err := os.WriteFile(rootConf, []byte(`
+user www-data;
+worker_processes auto;
+include modules-enabled/*.conf;
+events { worker_connections 768; }
+http {
+    include mime.types;
+    include conf.d/*.conf;
+    include sites-enabled/*;
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ConvertNginxFiles([]string{rootConf})
+	if err != nil {
+		t.Fatalf("ConvertNginxFiles(Ubuntu+Certbot): %v", err)
+	}
+	if res.ManualReviewCount != 0 {
+		var sb strings.Builder
+		res.WriteReport(&sb)
+		t.Fatalf("expected 0 manual-review items on clean Ubuntu+Certbot layout, got %d:\n%s", res.ManualReviewCount, sb.String())
+	}
+	sum := res.ConvertedCount + res.ConvertedDiffCount + res.ManualReviewCount + res.NotApplicableCount
+	if sum != res.TotalDirectives {
+		t.Fatalf("4-bucket sum (%d) != TotalDirectives (%d)", sum, res.TotalDirectives)
+	}
+
+	outJSON := filepath.Join(etcNginx, "zerven.json")
+	if err := os.WriteFile(outJSON, res.JSONBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var parsed Config
+	if err := applyConfigFile(outJSON, flag.NewFlagSet("ub", flag.ContinueOnError), &parsed); err != nil {
+		t.Fatalf("applyConfigFile: %v", err)
+	}
+	if !parsed.SPAMode || parsed.RootDir != "/var/www/portal/dist" || len(parsed.ProxyRules) != 1 {
+		t.Fatalf("Certbot port-80 redirect stub clobbered or corrupted active site: %+v", parsed)
+	}
+}
+
+func TestResolveListenAddrBareHostWithPortFlag(t *testing.T) {
+	cases := []struct {
+		addr string
+		port int
+		want string
+	}{
+		{"", 8080, ":8080"},
+		{"127.0.0.1", 18080, "127.0.0.1:18080"},
+		{"::1", 18080, "[::1]:18080"},
+		{"127.0.0.1:9090", 18080, "127.0.0.1:9090"},
+		{":3000", 8080, ":3000"},
+	}
+	for _, tc := range cases {
+		if got := resolveListenAddr(tc.addr, tc.port); got != tc.want {
+			t.Fatalf("resolveListenAddr(%q, %d) = %q, want %q", tc.addr, tc.port, got, tc.want)
 		}
 	}
 }
