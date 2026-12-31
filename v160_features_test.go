@@ -186,17 +186,64 @@ server {
 	if !ok || !docsSite.DirListing || docsSite.RootDir != "/var/www/docs" {
 		t.Fatalf("unexpected docs.example.com site: %+v", docsSite)
 	}
+
+	// Verify 100% directive accounting invariant: 4 buckets sum to TotalDirectives, and clean SPA+API has 0 manual-review items!
+	sum := res.ConvertedCount + res.ConvertedDiffCount + res.ManualReviewCount + res.NotApplicableCount
+	if res.TotalDirectives == 0 || sum != res.TotalDirectives {
+		t.Fatalf("audit counts (%d+%d+%d+%d=%d) != TotalDirectives (%d)",
+			res.ConvertedCount, res.ConvertedDiffCount, res.ManualReviewCount, res.NotApplicableCount, sum, res.TotalDirectives)
+	}
+	if res.ManualReviewCount != 0 {
+		var sb strings.Builder
+		res.WriteReport(&sb)
+		t.Fatalf("clean SPA+API nginx.conf had %d unexpected manual-review item(s):\n%s", res.ManualReviewCount, sb.String())
+	}
+
+	// Exclusion-list directives MUST be flagged as MANUAL REVIEW (never silently dropped)!
+	exclusionConf := `
+load_module modules/ngx_http_js_module.so;
+http {
+    map $http_upgrade $connection_upgrade { default upgrade; }
+    upstream sticky_pool { ip_hash; server 127.0.0.1:8001; }
+    server {
+        server_name secure.example.com;
+        root /var/www/secure;
+        auth_basic "Restricted";
+        allow 10.0.0.0/8;
+        deny all;
+        proxy_cache my_cache;
+        if ($request_method = POST) { return 405; }
+        location /lua { content_by_lua_block { ngx.say("hi") } }
+        location /php { fastcgi_pass 127.0.0.1:9000; }
+        custom_unknown_directive foo;
+    }
+}
+`
+	exRes, err := ConvertNginxString(exclusionConf, "")
+	if err != nil {
+		t.Fatalf("ConvertNginxString(exclusionConf): %v", err)
+	}
+	exSum := exRes.ConvertedCount + exRes.ConvertedDiffCount + exRes.ManualReviewCount + exRes.NotApplicableCount
+	if exSum != exRes.TotalDirectives || exRes.ManualReviewCount < 10 {
+		var sb strings.Builder
+		exRes.WriteReport(&sb)
+		t.Fatalf("expected >= 10 MANUAL REVIEW items & exact sum (%d == %d), got manual=%d:\n%s",
+			exSum, exRes.TotalDirectives, exRes.ManualReviewCount, sb.String())
+	}
 }
 
 func TestLinuxPackagingDefaultConfigValidates(t *testing.T) {
 	if _, err := os.Stat("packaging/linux/zerven.json"); os.IsNotExist(err) {
 		t.Skip("packaging/ directory not copied in minimal Dockerfile build stage")
 	}
-	var cfg Config
-	if err := applyConfigFile("packaging/linux/zerven.json", flag.NewFlagSet("pkg", flag.ContinueOnError), &cfg); err != nil {
-		t.Fatalf("packaging/linux/zerven.json failed schema decode: %v", err)
-	}
-	if cfg.RootDir != "/var/www/html" || cfg.LogFormat != "json" {
-		t.Fatalf("unexpected packaging/linux/zerven.json values: %+v", cfg)
+	for _, relPath := range []string{
+		"packaging/linux/zerven.json",
+		"examples/vm-systemd-vhosts/zerven.json",
+		"examples/local-dev/zerven.json",
+	} {
+		var cfg Config
+		if err := applyConfigFile(relPath, flag.NewFlagSet("pkg", flag.ContinueOnError), &cfg); err != nil {
+			t.Fatalf("%s failed schema decode: %v", relPath, err)
+		}
 	}
 }

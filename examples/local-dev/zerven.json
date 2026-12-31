@@ -1,0 +1,10 @@
+{
+  "root": "./dist",
+  "spa": true,
+  "watch": true,
+  "https": true,
+  "env-prefix": "PUBLIC_,VITE_",
+  "proxy": [
+    "strip:/api/=https://api.staging.example.com"
+  ]
+}

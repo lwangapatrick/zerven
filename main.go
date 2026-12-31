@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.6.0"
+	version           = "1.7.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -979,7 +979,8 @@ func main() {
 	untrustFlag := flag.Bool("untrust", false, "Remove local ~/.zerven Root CA from OS/browser trust store and delete CA files (or run: zerven untrust)")
 	validateFlag := flag.Bool("validate", false, "Validate configuration, routes, virtual hosts & TLS certs and exit 0/1 (or run: zerven validate)")
 	serviceFlag := flag.Bool("service", false, "Print a hardened non-root Linux systemd unit file and exit (or run: zerven service)")
-	fromNginxFlag := flag.Bool("from-nginx", false, "Convert nginx.conf file(s) passed as positional args into zerven.json (or run: zerven from-nginx)")
+	fromNginxFlag := flag.Bool("from-nginx", false, "Audit & convert nginx.conf file(s) into zerven.json (or run: zerven from-nginx)")
+	strictFlag := flag.Bool("strict", false, "Exit with code 2 from 'zerven from-nginx' when manual-review items exist (CI gate)")
 	hashPasswordFlag := flag.String("hash-password", "", "Generate PBKDF2-SHA256 basic-auth hash for username (reads ZERVEN_PASSWORD, user:pass, or stdin)")
 	outFlag := flag.String("out", "", "Optional output file path for 'zerven service' or 'zerven from-nginx'")
 	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2; auto-reloads on renewal)")
@@ -1046,26 +1047,24 @@ func main() {
 
 	if *fromNginxFlag {
 		if flag.NArg() == 0 {
-			log.Fatalf("usage: zerven from-nginx <nginx.conf> [more.conf...] [-out zerven.json]")
+			log.Fatalf("usage: zerven from-nginx [-strict] [-out zerven.json] <nginx.conf> [more.conf...]")
 		}
 		res, err := ConvertNginxFiles(flag.Args())
 		if err != nil {
 			log.Fatalf("from-nginx failed: %v", err)
 		}
-		for _, s := range res.Summary {
-			fmt.Fprintf(os.Stderr, "zerven from-nginx: %s\n", s)
-		}
-		for _, w := range res.Warnings {
-			fmt.Fprintf(os.Stderr, "  ! note: %s\n", w)
-		}
+		res.WriteReport(os.Stderr)
 		if strings.TrimSpace(*outFlag) != "" {
 			if err := os.WriteFile(*outFlag, res.JSONBytes, 0o644); err != nil {
 				log.Fatalf("write %q: %v", *outFlag, err)
 			}
 			fmt.Fprintf(os.Stderr, "  + wrote %s (run: zerven validate -config %s)\n", *outFlag, *outFlag)
-			return
+		} else {
+			_, _ = os.Stdout.Write(res.JSONBytes)
 		}
-		_, _ = os.Stdout.Write(res.JSONBytes)
+		if *strictFlag && res.ManualReviewCount > 0 {
+			os.Exit(2)
+		}
 		return
 	}
 
