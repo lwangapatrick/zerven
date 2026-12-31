@@ -1,0 +1,47 @@
+name: NGINX Migration Gap (zerven from-nginx)
+description: Share an nginx.conf directive or pattern that flagged MANUAL REVIEW or converted unexpectedly
+title: "migration(from-nginx): "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Testing `zerven from-nginx` against real-world standalone NGINX configs is the fastest way to improve migration coverage. Paste the sanitized directive or block below!
+  - type: input
+    id: version
+    attributes:
+      label: zerven version
+      placeholder: "v1.7.0"
+    validations:
+      required: true
+  - type: textarea
+    id: nginx_snippet
+    attributes:
+      label: Sanitized nginx.conf snippet
+      description: Redact internal hostnames or paths if needed
+      render: nginx
+      placeholder: |
+        server {
+            listen 80;
+            server_name app.example.com;
+            location / {
+                try_files $uri $uri/ /index.html;
+            }
+        }
+    validations:
+      required: true
+  - type: textarea
+    id: audit_output
+    attributes:
+      label: Output from `zerven from-nginx`
+      description: Paste the `[MANUAL REVIEW]` or `[CONVERTED WITH DIFFERENCE]` audit line(s)
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired behaviour
+      description: Should `zerven from-nginx` translate this automatically, map it with a warning note, or document a cleaner migration pattern in `docs/MIGRATING_FROM_NGINX.md`?
+    validations:
+      required: false

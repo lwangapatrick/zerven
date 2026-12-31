@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected HTTP behaviour in zerven
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing `zerven`! Sharing an exact reproduction command or `zerven.json` helps us ship a fix fast.
+  - type: input
+    id: version
+    attributes:
+      label: zerven version & platform
+      description: Output of `zerven -version` (or GHCR image tag) and OS / architecture
+      placeholder: "zerven v1.7.0 (go1.27.5 linux/amd64, zero-deps stdlib) — Ubuntu 24.04 VM / FROM scratch container"
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment mode
+      options:
+        - Container (FROM scratch / Docker / Kubernetes pod behind Ingress)
+        - Linux VM or bare-metal (systemd / .deb / .rpm / binary)
+        - Local development (macOS / Linux / Windows laptop)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps or config to reproduce
+      description: CLI flags, `zerven.json` (redact any secrets), or `curl` command
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behaviour
+      description: What HTTP status, header, or log output did you expect, and what happened instead?
+    validations:
+      required: true
