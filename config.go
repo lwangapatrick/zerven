@@ -37,6 +37,7 @@ type fileConfig struct {
 	HTTPS             *bool                  `json:"https"`
 	TLSCert           *string                `json:"tls-cert"`
 	TLSKey            *string                `json:"tls-key"`
+	BasicAuth         *[]string              `json:"basic-auth"`
 	Sites             map[string]*fileConfig `json:"sites"`
 }
 
@@ -73,6 +74,7 @@ func applyFieldsToConfig(file *fileConfig, explicit map[string]bool, cfg *Config
 	useFileValue(explicit["https"], &cfg.HTTPS, file.HTTPS)
 	useFileValue(explicit["tls-cert"], &cfg.TLSCert, file.TLSCert)
 	useFileValue(explicit["tls-key"], &cfg.TLSKey, file.TLSKey)
+	useFileValue(explicit["basic-auth"], &cfg.BasicAuthSpecs, file.BasicAuth)
 	return nil
 }
 
@@ -142,6 +144,7 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 				EnvGlobal:         cfg.EnvGlobal,
 				Environ:           cfg.Environ,
 				DebugHeaders:      cfg.DebugHeaders,
+				BasicAuthSpecs:    append([]string(nil), cfg.BasicAuthSpecs...),
 			}
 			if err := applyFieldsToConfig(siteFC, noExplicit, &siteCfg); err != nil {
 				return fmt.Errorf("sites[%q]: %w", hostKey, err)

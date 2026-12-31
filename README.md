@@ -27,6 +27,7 @@
 | **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE, prefix strip & `Host` SNI)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`, `-proxy-strip`)** |
 | **Zero-dependency live browser auto-reload & 1-command trusted local HTTPS (`zerven trust`)** | Needs external tools + OpenSSL / `mkcert` | `45 MB` binary (`200+` deps) | **Built-in (`-watch`, `-https`, `zerven trust`)** |
 | **Declarative JSON config, multi-domain virtual hosts (`"sites"`), `SIGHUP` reload & `systemd` generator** | Custom `nginx.conf` DSL | `Caddyfile` / JSON | **Built-in (`-config`, `zerven validate`, `zerven service`)** |
+| **1-command `nginx.conf` converter & zero-dependency PBKDF2 HTTP Basic Auth** | Needs `apache2-utils` (`htpasswd`) | Manual rewrite | **Built-in (`zerven from-nginx`, `zerven hash-password`)** |
 | **1-command 0-CVE `FROM scratch` project scaffolder (Vite / Next / Astro / CRA / Angular)** | No | No | **Built-in (`zerven init`)** |
 | **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
 
@@ -46,18 +47,26 @@
 # Option A: Homebrew (macOS & Linux — zero Go required)
 brew install lwangapatrick/tap/zerven
 
-# Option B: Pre-built static binary from GitHub Releases (macOS/Linux)
+# Option B: Native Linux VM Packages (.deb for Ubuntu/Debian, .rpm for RHEL/Fedora/Rocky — includes systemd unit!)
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/lwangapatrick/zerven/releases/latest | sed 's#.*/v##')
+# Debian / Ubuntu:
+curl -fsSLO "https://github.com/lwangapatrick/zerven/releases/download/v${VER}/zerven_${VER}_linux_${ARCH}.deb" && sudo apt install "./zerven_${VER}_linux_${ARCH}.deb"
+# RHEL / Fedora / Rocky:
+curl -fsSLO "https://github.com/lwangapatrick/zerven/releases/download/v${VER}/zerven_${VER}_linux_${ARCH}.rpm" && sudo dnf install "./zerven_${VER}_linux_${ARCH}.rpm"
+
+# Option C: Pre-built static binary tarball from GitHub Releases (macOS/Linux)
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/lwangapatrick/zerven/releases/latest | sed 's#.*/v##')
 curl -fsSL "https://github.com/lwangapatrick/zerven/releases/download/v${VER}/zerven_${VER}_${OS}_${ARCH}.tar.gz" | tar -xz zerven
 sudo mv zerven /usr/local/bin/zerven
 
-# Option C: Go toolchain or Nix Flake (zero vendorHash!)
+# Option D: Go toolchain or Nix Flake (zero vendorHash!)
 go install github.com/lwangapatrick/zerven@latest
 nix run github:lwangapatrick/zerven -- -version
 
-# Option D: From source (runs go vet + race-detector unit tests -> ~/.local/bin/zerven)
+# Option E: From source (runs go vet + race-detector unit tests -> ~/.local/bin/zerven)
 make install
 ```
 
@@ -97,9 +106,14 @@ zerven init
 zerven trust
 zerven ./dist -spa -watch -https -port 3000 -proxy 'strip:/api/=https://api.staging.example.com'
 
-# 8. Linux VM & bare-metal operations: config pre-flight ('nginx -t') + hardened non-root systemd service
+# 8. Linux VM migration & operations: convert existing nginx.conf -> zerven.json, validate & install systemd unit
+zerven from-nginx /etc/nginx/sites-enabled/*.conf -out /etc/zerven/zerven.json
 zerven validate -config /etc/zerven/zerven.json
 sudo zerven service -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd/system/zerven.service
+
+# 9. Zero-dependency salted PBKDF2-SHA256 HTTP Basic Auth for staging sites or /admin/ routes
+HASH=$(ZERVEN_PASSWORD='change-me' zerven hash-password admin)
+zerven ./dist -spa -basic-auth "/admin/=${HASH}" -port 3000
 ```
 
 ### JSON configuration
@@ -123,16 +137,16 @@ working directory. An explicit flag wins regardless of argument order. Passing
 
 Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
 `log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
-`lb-health-interval`, `rewrite`, `rate`, `burst`, `trust-proxy`, `env-prefix`,
+`lb-health-interval`, `rewrite`, `basic-auth`, `rate`, `burst`, `trust-proxy`, `env-prefix`,
 `env-global`, `debug-headers`, `watch`, `https`, `tls-cert`, `tls-key`, and `sites`.
-Use string arrays for `immutable`, `proxy` and `rewrite`, a duration string for
+Use string arrays for `immutable`, `proxy`, `rewrite`, and `basic-auth`, a duration string for
 `lb-health-interval`, and an optional `"sites": { "app.example.com": { ... }, "*.example.com": { ... } }`
 map for multi-domain virtual hosting (with SNI & automatic PEM renewal hot-reloading).
 Send `SIGHUP` (`systemctl reload zerven`) to atomically hot-reload `zerven.json` with zero
 dropped connections, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
 to pre-validate edits. Listener bind address/port (`-port`, `-addr`) and one-shot commands
-(`init`, `trust`, `untrust`, `validate`, `service`, `-precompress`, `-probe`) remain
-command-line flags. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)** for full VM recipes.
+(`init`, `trust`, `untrust`, `validate`, `service`, `from-nginx`, `hash-password`,
+`-precompress`, `-probe`) remain command-line flags. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)** for full VM recipes.
 
 ### Access logs
 
@@ -194,16 +208,25 @@ ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8
 
 ## 4. Supply-Chain Verification & Reproducible Benchmarks
 
+| Metric (SPA + `/api/` Reverse Proxy + TLS) | `nginx:alpine` | `Caddy` | **`zerven` (`FROM scratch`)** |
+| :--- | :--- | :--- | :--- |
+| **Container image size (compressed / unpacked)** | `~18 MB` / `~48 MB` | `~20 MB` / `~52 MB` | **`~3.4 MB` / `~8.0 MB`** |
+| **OS packages & shell surface** | `43+` Alpine pkgs + `/bin/sh` | `40+` Alpine pkgs | **`0` OS pkgs, no `/bin/sh`** |
+| **Third-party library dependencies** | `openssl`, `pcre2`, `zlib`, `musl` | `200+` Go modules | **`0` (`100%` Go stdlib)** |
+| **Live idle memory (RSS)** | `~10 MB` | `~38 MB` | **`~8–12 MB`** |
+| **Config lines for SPA + WS/SSE `/api/` + TLS** | `~54 lines` (`nginx.conf`) | `~16 lines` | **`~12 lines` (`zerven.json`)** |
+| **Pre-compressed asset throughput (Apple Silicon, `ab -c 64 -k`)** | `~45k–55k req/s` | `~35k–45k req/s` | **`~49,000 req/s` (`p50=1ms`, `p99=5ms`)** |
+
 Every official `ghcr.io/lwangapatrick/zerven` multi-arch `FROM scratch` release image carries a cryptographic **SLSA Build Provenance Attestation** verifiable with the GitHub CLI:
 
 ```bash
 gh attestation verify oci://ghcr.io/lwangapatrick/zerven:latest --owner lwangapatrick
 ```
 
-Run the built-in Go microbenchmark suite locally anytime:
+Reproduce binary size, idle RSS memory, keep-alive throughput, and zero-allocation microbenchmarks locally anytime:
 
 ```bash
-go test -bench=. -benchmem ./...
+./benchmarks/shootout.sh
 ```
 
 ---

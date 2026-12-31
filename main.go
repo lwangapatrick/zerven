@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.5.0"
+	version           = "1.6.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -126,6 +126,7 @@ type Config struct {
 	HTTPS             bool              // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
 	TLSCert           string            // Optional TLS certificate PEM path (hot-reloaded on mtime change)
 	TLSKey            string            // Optional TLS private key PEM path (hot-reloaded on mtime change)
+	BasicAuthSpecs    []string          // Optional constant-time HTTP Basic Auth rules (`[/prefix/=]user:<hash>`)
 	Sites             map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
 }
 
@@ -541,6 +542,14 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		return nil, err
 	}
 
+	authGuard, err := ParseBasicAuthGuard(cfg.BasicAuthSpecs)
+	if err != nil {
+		for _, p := range pools {
+			p.Close()
+		}
+		return nil, err
+	}
+
 	limiter := NewRateLimiter(cfg.RatePerSec, cfg.RateBurst, cfg.TrustProxy)
 
 	var envJSAsset *InMemoryAsset
@@ -621,6 +630,12 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 				http.Error(w, "429 too many requests", http.StatusTooManyRequests)
 				return
 			}
+		}
+
+		// 1b. Constant-time HTTP Basic Auth guard (exempting /healthz probes)
+		if authGuard != nil && !authGuard.Authorize(r) {
+			writeBasicAuthChallenge(w, r, cfg.EnableCORS)
+			return
 		}
 
 		// 2. RE2 regex URL rewrites & HTTP redirects
@@ -859,9 +874,13 @@ EXAMPLES:
   # 7. Trust local Root CA once so 'zerven -https' opens with a green padlock & zero warnings
   zerven trust
 
-  # 8. Validate zerven.json ('nginx -t' equivalent) & generate a hardened Linux VM systemd unit
+  # 8. Convert an existing nginx.conf -> zerven.json, validate & generate systemd service
+  zerven from-nginx /etc/nginx/sites-enabled/app.conf -out /etc/zerven/zerven.json
   zerven validate -config /etc/zerven/zerven.json
   zerven service -config /etc/zerven/zerven.json -addr :443
+
+  # 9. Generate a salted PBKDF2-SHA256 HTTP Basic Auth credential for staging / admin routes
+  ZERVEN_PASSWORD='my-secret-password' zerven hash-password admin
 
 FLAGS:
 `, version, runtime.GOOS, runtime.GOARCH)
@@ -881,6 +900,8 @@ func reorderArgsForStdlibFlag(args []string) []string {
 		"-lb-health-path": true, "--lb-health-path": true,
 		"-lb-health-interval": true, "--lb-health-interval": true,
 		"-rewrite": true, "--rewrite": true,
+		"-basic-auth": true, "--basic-auth": true,
+		"-hash-password": true, "--hash-password": true,
 		"-rate": true, "--rate": true,
 		"-burst": true, "--burst": true,
 		"-precompress": true, "--precompress": true,
@@ -917,6 +938,7 @@ func main() {
 
 	var proxyFlags multiFlag
 	var rewriteFlags multiFlag
+	var basicAuthFlags multiFlag
 
 	configFlag := flag.String("config", "", "Read server settings from a JSON file (explicit flags take precedence)")
 	rootFlag := flag.String("root", ".", "Directory to serve (or pass as first positional argument)")
@@ -937,6 +959,7 @@ func main() {
 	lbHealthIntervalFlag := flag.Duration("lb-health-interval", 5*time.Second, "Active health check interval for multi-backend pools")
 
 	flag.Var(&rewriteFlags, "rewrite", "RE2 regex rewrite/redirect rule (repeatable): '^/old/(.*)$=/new/$1[:301|302|307|308]'")
+	flag.Var(&basicAuthFlags, "basic-auth", "Constant-time HTTP Basic Auth rule (repeatable): '[/prefix/=]user:$pbkdf2-sha256$...'")
 
 	rateFlag := flag.Float64("rate", 0, "Per-IP steady rate limit in requests/sec (0 = disabled)")
 	burstFlag := flag.Int("burst", 0, "Per-IP token-bucket burst allowance (defaults to ceil(-rate))")
@@ -956,12 +979,14 @@ func main() {
 	untrustFlag := flag.Bool("untrust", false, "Remove local ~/.zerven Root CA from OS/browser trust store and delete CA files (or run: zerven untrust)")
 	validateFlag := flag.Bool("validate", false, "Validate configuration, routes, virtual hosts & TLS certs and exit 0/1 (or run: zerven validate)")
 	serviceFlag := flag.Bool("service", false, "Print a hardened non-root Linux systemd unit file and exit (or run: zerven service)")
-	outFlag := flag.String("out", "", "Optional output file path for 'zerven service'")
+	fromNginxFlag := flag.Bool("from-nginx", false, "Convert nginx.conf file(s) passed as positional args into zerven.json (or run: zerven from-nginx)")
+	hashPasswordFlag := flag.String("hash-password", "", "Generate PBKDF2-SHA256 basic-auth hash for username (reads ZERVEN_PASSWORD, user:pass, or stdin)")
+	outFlag := flag.String("out", "", "Optional output file path for 'zerven service' or 'zerven from-nginx'")
 	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2; auto-reloads on renewal)")
 	tlsKeyFlag := flag.String("tls-key", "", "Path to TLS private key PEM (auto-reloads on renewal)")
 	versionFlag := flag.Bool("version", false, "Print version and Go toolchain info")
 
-	// Allow `zerven init|trust|untrust|validate|service`, bare `-init`, and bare `-probe`.
+	// Allow `zerven init|trust|untrust|validate|service|from-nginx|hash-password`, bare `-init`, and bare `-probe`.
 	rawArgs := append([]string(nil), os.Args[1:]...)
 	if len(rawArgs) > 0 {
 		switch rawArgs[0] {
@@ -975,6 +1000,10 @@ func main() {
 			rawArgs[0] = "-validate"
 		case "service":
 			rawArgs[0] = "-service"
+		case "from-nginx":
+			rawArgs[0] = "-from-nginx"
+		case "hash-password":
+			rawArgs[0] = "-hash-password"
 		}
 	}
 	for i, a := range rawArgs {
@@ -989,6 +1018,54 @@ func main() {
 
 	if *versionFlag {
 		fmt.Printf("zerven v%s (%s %s/%s, zero-deps stdlib)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return
+	}
+
+	if *hashPasswordFlag != "" {
+		spec := strings.TrimSpace(*hashPasswordFlag)
+		userPart := spec
+		passPart := os.Getenv("ZERVEN_PASSWORD")
+		if colon := strings.IndexByte(spec, ':'); colon > 0 {
+			userPart = spec[:colon]
+			passPart = spec[colon+1:]
+		} else if passPart == "" {
+			fmt.Fprintf(os.Stderr, "Enter password for %q: ", userPart)
+			sc := bufio.NewScanner(os.Stdin)
+			if sc.Scan() {
+				passPart = strings.TrimRight(sc.Text(), "\r\n")
+			}
+			fmt.Fprintln(os.Stderr)
+		}
+		hashed, err := HashBasicAuthPassword(userPart, passPart)
+		if err != nil {
+			log.Fatalf("hash-password failed: %v", err)
+		}
+		fmt.Println(hashed)
+		return
+	}
+
+	if *fromNginxFlag {
+		if flag.NArg() == 0 {
+			log.Fatalf("usage: zerven from-nginx <nginx.conf> [more.conf...] [-out zerven.json]")
+		}
+		res, err := ConvertNginxFiles(flag.Args())
+		if err != nil {
+			log.Fatalf("from-nginx failed: %v", err)
+		}
+		for _, s := range res.Summary {
+			fmt.Fprintf(os.Stderr, "zerven from-nginx: %s\n", s)
+		}
+		for _, w := range res.Warnings {
+			fmt.Fprintf(os.Stderr, "  ! note: %s\n", w)
+		}
+		if strings.TrimSpace(*outFlag) != "" {
+			if err := os.WriteFile(*outFlag, res.JSONBytes, 0o644); err != nil {
+				log.Fatalf("write %q: %v", *outFlag, err)
+			}
+			fmt.Fprintf(os.Stderr, "  + wrote %s (run: zerven validate -config %s)\n", *outFlag, *outFlag)
+			return
+		}
+		_, _ = os.Stdout.Write(res.JSONBytes)
 		return
 	}
 
@@ -1111,6 +1188,7 @@ func main() {
 			HTTPS:             *httpsFlag,
 			TLSCert:           *tlsCertFlag,
 			TLSKey:            *tlsKeyFlag,
+			BasicAuthSpecs:    basicAuthFlags,
 		}
 		if *configFlag != "" {
 			if err := applyConfigFile(*configFlag, flag.CommandLine, &c); err != nil {

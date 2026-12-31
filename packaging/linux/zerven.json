@@ -1,0 +1,5 @@
+{
+  "root": "/var/www/html",
+  "spa": false,
+  "log-format": "json"
+}

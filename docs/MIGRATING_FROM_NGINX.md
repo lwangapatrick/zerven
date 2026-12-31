@@ -2,6 +2,15 @@
 
 `zerven` replaces **standalone NGINX** for static sites, Single-Page Applications (SPAs), and multi-domain `/api/` reverse-proxy gateways—collapsing 45+ lines of fragile `nginx.conf` directives into a single `3.4 MB` zero-dependency binary and ~10 lines of `zerven.json`.
 
+### 10-Second Automated Conversion (`zerven from-nginx`)
+
+Translate your existing standalone `/etc/nginx/sites-enabled/*.conf` files automatically and validate the generated `zerven.json` in two commands:
+
+```bash
+zerven from-nginx /etc/nginx/sites-enabled/*.conf -out /etc/zerven/zerven.json
+zerven validate -config /etc/zerven/zerven.json
+```
+
 ---
 
 ## 1. Side-by-Side Rosetta Stone (`nginx.conf` → `zerven.json`)
