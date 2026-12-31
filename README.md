@@ -26,7 +26,7 @@
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
 | **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE, prefix strip & `Host` SNI)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`, `-proxy-strip`)** |
 | **Zero-dependency live browser auto-reload & 1-command trusted local HTTPS (`zerven trust`)** | Needs external tools + OpenSSL / `mkcert` | `45 MB` binary (`200+` deps) | **Built-in (`-watch`, `-https`, `zerven trust`)** |
-| **Declarative JSON config with CLI override precedence** | Custom `nginx.conf` DSL | `Caddyfile` / JSON | **Built-in (`-config zerven.json`)** |
+| **Declarative JSON config, multi-domain virtual hosts (`"sites"`), `SIGHUP` reload & `systemd` generator** | Custom `nginx.conf` DSL | `Caddyfile` / JSON | **Built-in (`-config`, `zerven validate`, `zerven service`)** |
 | **1-command 0-CVE `FROM scratch` project scaffolder (Vite / Next / Astro / CRA / Angular)** | No | No | **Built-in (`zerven init`)** |
 | **Structured single-line JSON access logs (Loki / Datadog / Vector ready)** | Custom `log_format` block | Default JSON | **Built-in (`-log-format json`)** |
 
@@ -35,7 +35,7 @@
 `zerven` replaces **standalone NGINX**—not cluster-wide Kubernetes Ingress controllers:
 
 - **Inside Containers Behind Traefik, Envoy, Cloudflare, or AWS ALB (Ideal):** Use Traefik or Envoy Gateway at the Kubernetes cluster edge, and run `zerven` **inside your frontend/SPA pods** instead of `nginx:alpine` to eliminate OS/C-library CVE churn, `/bin/sh` entrypoints, and rotated-chunk white screens.
-- **On Linux VMs, Bare-Metal Servers & Local Dev Laptops (Ideal):** Drop in a single `3.4 MB` static binary (`zerven -config zerven.json`) to serve static frontends and reverse-proxy `/api/` backends (WebSockets, unbuffered SSE, RE2 rewrites, rate limiting) without 45 lines of `nginx.conf` boilerplate.
+- **On Linux VMs, Bare-Metal Servers & Local Dev Laptops (Ideal):** Drop in a single `3.4 MB` static binary (`zerven -config zerven.json`) to serve multiple virtual-hosted domains (`"sites"`), auto-reload renewed Certbot Let's Encrypt certificates without restarts, validate & hot-reload routes via `SIGHUP` (`zerven validate && systemctl reload zerven`), and reverse-proxy `/api/` backends without 45 lines of `nginx.conf` boilerplate. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)**.
 - **Explicit Non-Goals:** `zerven` is intentionally **not** a dynamic Kubernetes CRD Ingress controller (use Traefik / Envoy Gateway) and **not** an outbound forward HTTP proxy (use Squid / Envoy). Keeping scope tight preserves `zerven`'s `0`-dependency, `100%` Go stdlib security guarantee.
 
 ---
@@ -96,6 +96,10 @@ zerven init
 # 7. Local & LAN developer superpowers: 1-time trusted HTTPS padlock + live browser auto-reload (-watch) + staging API proxy
 zerven trust
 zerven ./dist -spa -watch -https -port 3000 -proxy 'strip:/api/=https://api.staging.example.com'
+
+# 8. Linux VM & bare-metal operations: config pre-flight ('nginx -t') + hardened non-root systemd service
+zerven validate -config /etc/zerven/zerven.json
+sudo zerven service -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd/system/zerven.service
 ```
 
 ### JSON configuration
@@ -120,12 +124,15 @@ working directory. An explicit flag wins regardless of argument order. Passing
 Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
 `log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
 `lb-health-interval`, `rewrite`, `rate`, `burst`, `trust-proxy`, `env-prefix`,
-`env-global`, `debug-headers`, `watch`, and `https`.
-Use string arrays for `immutable`, `proxy` and `rewrite`, and a duration string for
-`lb-health-interval`. Unknown fields and extra JSON documents stop startup.
-Listener bind address/port (`-port`, `-addr`), custom PEM certificate paths
-(`-tls-cert`, `-tls-key`), and one-shot commands (`init`, `trust`, `untrust`,
-`-precompress`, `-probe`) remain command-line flags.
+`env-global`, `debug-headers`, `watch`, `https`, `tls-cert`, `tls-key`, and `sites`.
+Use string arrays for `immutable`, `proxy` and `rewrite`, a duration string for
+`lb-health-interval`, and an optional `"sites": { "app.example.com": { ... }, "*.example.com": { ... } }`
+map for multi-domain virtual hosting (with SNI & automatic PEM renewal hot-reloading).
+Send `SIGHUP` (`systemctl reload zerven`) to atomically hot-reload `zerven.json` with zero
+dropped connections, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
+to pre-validate edits. Listener bind address/port (`-port`, `-addr`) and one-shot commands
+(`init`, `trust`, `untrust`, `validate`, `service`, `-precompress`, `-probe`) remain
+command-line flags. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)** for full VM recipes.
 
 ### Access logs
 

@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	version           = "1.4.0"
+	version           = "1.5.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -120,17 +120,21 @@ type Config struct {
 	EnvPrefix         string
 	EnvGlobal         string
 	Environ           []string
-	DebugHeaders      bool          // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
-	Watch             bool          // Opt-in live browser auto-reload via SSE (/__zerven_reload)
-	WatchInterval     time.Duration // Optional poll interval override for tests (defaults to 350ms)
-	HTTPS             bool          // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
+	DebugHeaders      bool              // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
+	Watch             bool              // Opt-in live browser auto-reload via SSE (/__zerven_reload)
+	WatchInterval     time.Duration     // Optional poll interval override for tests (defaults to 350ms)
+	HTTPS             bool              // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
+	TLSCert           string            // Optional TLS certificate PEM path (hot-reloaded on mtime change)
+	TLSKey            string            // Optional TLS private key PEM path (hot-reloaded on mtime change)
+	Sites             map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
 }
 
 type ServerRuntime struct {
-	Handler http.Handler
-	limiter *RateLimiter
-	pools   []*UpstreamPool
-	watcher *FileWatcher
+	Handler  http.Handler
+	limiter  *RateLimiter
+	pools    []*UpstreamPool
+	watcher  *FileWatcher
+	children []*ServerRuntime
 }
 
 func (sr *ServerRuntime) Close() {
@@ -141,6 +145,9 @@ func (sr *ServerRuntime) Close() {
 	sr.watcher.Close()
 	for _, p := range sr.pools {
 		p.Close()
+	}
+	for _, ch := range sr.children {
+		ch.Close()
 	}
 }
 
@@ -495,20 +502,32 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 }
 
 func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
+	if len(cfg.Sites) > 0 {
+		return buildVHostRuntime(cfg)
+	}
+	return buildSingleSiteRuntime(cfg, false)
+}
+
+func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, error) {
 	if cfg.LogFormat != "" && cfg.LogFormat != "text" && cfg.LogFormat != "json" {
 		return nil, fmt.Errorf("invalid log format %q (want text or json)", cfg.LogFormat)
 	}
-	rootAbs, err := filepath.Abs(cfg.RootDir)
-	if err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(rootAbs)
-	if err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("root directory %q does not exist or is not a directory", rootAbs)
-	}
-	rootReal := rootAbs
-	if resolved, err := filepath.EvalSymlinks(rootAbs); err == nil {
-		rootReal = resolved
+	hasStaticRoot := !(allowProxyOnly && strings.TrimSpace(cfg.RootDir) == "" && len(cfg.ProxyRules) > 0)
+	var rootAbs, rootReal string
+	if hasStaticRoot {
+		var err error
+		rootAbs, err = filepath.Abs(cfg.RootDir)
+		if err != nil {
+			return nil, err
+		}
+		info, err := os.Stat(rootAbs)
+		if err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("root directory %q does not exist or is not a directory", rootAbs)
+		}
+		rootReal = rootAbs
+		if resolved, err := filepath.EvalSymlinks(rootAbs); err == nil {
+			rootReal = resolved
+		}
 	}
 
 	rewrites, err := ParseRewriteRules(cfg.RewriteSpecs)
@@ -533,8 +552,10 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		}
 		pubEnv := CollectPublicEnv(cfg.EnvPrefix, envSource)
 		idxPath := ""
-		if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
-			idxPath = fp
+		if hasStaticRoot {
+			if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
+				idxPath = fp
+			}
 		}
 		var envErr error
 		envJSAsset, envIndexAsset, envErr = BuildRuntimeEnvBundle(idxPath, cfg.EnvGlobal, pubEnv)
@@ -551,7 +572,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 	}
 
 	var watcher *FileWatcher
-	if cfg.Watch {
+	if cfg.Watch && hasStaticRoot {
 		watcher = NewFileWatcher(rootReal, cfg.WatchInterval)
 	}
 
@@ -669,7 +690,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 			return
 		}
 
-		if cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") {
+		if cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") || !hasStaticRoot {
 			writeNotFound(w, r, cfg.EnableCORS)
 			return
 		}
@@ -837,6 +858,10 @@ EXAMPLES:
   # 7. Trust local Root CA once so 'zerven -https' opens with a green padlock & zero warnings
   zerven trust
 
+  # 8. Validate zerven.json ('nginx -t' equivalent) & generate a hardened Linux VM systemd unit
+  zerven validate -config /etc/zerven/zerven.json
+  zerven service -config /etc/zerven/zerven.json -addr :443
+
 FLAGS:
 `, version, runtime.GOOS, runtime.GOARCH)
 	flag.PrintDefaults()
@@ -860,6 +885,7 @@ func reorderArgsForStdlibFlag(args []string) []string {
 		"-precompress": true, "--precompress": true,
 		"-probe": true, "--probe": true,
 		"-init": true, "--init": true,
+		"-out": true, "--out": true,
 		"-tls-cert": true, "--tls-cert": true,
 		"-tls-key": true, "--tls-key": true,
 		"-env-prefix": true, "--env-prefix": true,
@@ -927,11 +953,14 @@ func main() {
 	forceFlag := flag.Bool("force", false, "Overwrite existing files when running zerven init / -init")
 	trustFlag := flag.Bool("trust", false, "Install local ~/.zerven Root CA into OS/browser trust store (or run: zerven trust)")
 	untrustFlag := flag.Bool("untrust", false, "Remove local ~/.zerven Root CA from OS/browser trust store and delete CA files (or run: zerven untrust)")
-	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2)")
-	tlsKeyFlag := flag.String("tls-key", "", "Path to TLS private key PEM")
+	validateFlag := flag.Bool("validate", false, "Validate configuration, routes, virtual hosts & TLS certs and exit 0/1 (or run: zerven validate)")
+	serviceFlag := flag.Bool("service", false, "Print a hardened non-root Linux systemd unit file and exit (or run: zerven service)")
+	outFlag := flag.String("out", "", "Optional output file path for 'zerven service'")
+	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2; auto-reloads on renewal)")
+	tlsKeyFlag := flag.String("tls-key", "", "Path to TLS private key PEM (auto-reloads on renewal)")
 	versionFlag := flag.Bool("version", false, "Print version and Go toolchain info")
 
-	// Allow `zerven init [dir]`, `zerven trust`, `zerven untrust`, bare `-init`, and bare `-probe`.
+	// Allow `zerven init|trust|untrust|validate|service`, bare `-init`, and bare `-probe`.
 	rawArgs := append([]string(nil), os.Args[1:]...)
 	if len(rawArgs) > 0 {
 		switch rawArgs[0] {
@@ -941,6 +970,10 @@ func main() {
 			rawArgs[0] = "-trust"
 		case "untrust":
 			rawArgs[0] = "-untrust"
+		case "validate":
+			rawArgs[0] = "-validate"
+		case "service":
+			rawArgs[0] = "-service"
 		}
 	}
 	for i, a := range rawArgs {
@@ -1026,6 +1059,24 @@ func main() {
 		listenAddr = fmt.Sprintf(":%d", *portFlag)
 	}
 
+	if *serviceFlag {
+		exePath, _ := os.Executable()
+		unit := GenerateSystemdUnit(ServiceOptions{
+			BinaryPath: exePath,
+			ConfigPath: *configFlag,
+			ListenAddr: listenAddr,
+		})
+		if strings.TrimSpace(*outFlag) != "" {
+			if err := os.WriteFile(*outFlag, []byte(unit), 0o644); err != nil {
+				log.Fatalf("write systemd unit %q: %v", *outFlag, err)
+			}
+			fmt.Printf("zerven service: wrote hardened systemd unit to %s\n", *outFlag)
+			return
+		}
+		fmt.Print(unit)
+		return
+	}
+
 	var immPrefixes []string
 	for _, p := range strings.Split(*immutableFlag, ",") {
 		if p = strings.TrimSpace(p); p != "" {
@@ -1033,46 +1084,73 @@ func main() {
 		}
 	}
 
-	cfg := Config{
-		RootDir:           rootDir,
-		SPAMode:           *spaFlag,
-		DirListing:        *listFlag,
-		EnableCompression: *gzipFlag,
-		EnableCORS:        *corsFlag,
-		Quiet:             *quietFlag,
-		LogFormat:         *logFormatFlag,
-		ImmutablePrefixes: immPrefixes,
-		ProxyRules:        proxyFlags,
-		ProxyStrip:        *proxyStripFlag,
-		LBStrategy:        *lbStrategyFlag,
-		LBHealthPath:      *lbHealthPathFlag,
-		LBHealthInterval:  *lbHealthIntervalFlag,
-		RewriteSpecs:      rewriteFlags,
-		RatePerSec:        *rateFlag,
-		RateBurst:         *burstFlag,
-		TrustProxy:        *trustProxyFlag,
-		EnvPrefix:         *envPrefixFlag,
-		EnvGlobal:         *envGlobalFlag,
-		DebugHeaders:      *debugHeadersFlag,
-		Watch:             *watchFlag,
-		HTTPS:             *httpsFlag,
-	}
-
-	if *configFlag != "" {
-		if err := applyConfigFile(*configFlag, flag.CommandLine, &cfg); err != nil {
-			log.Fatalf("config %q: %v", *configFlag, err)
+	buildConfigFromFlagsAndFile := func() (Config, error) {
+		c := Config{
+			RootDir:           rootDir,
+			SPAMode:           *spaFlag,
+			DirListing:        *listFlag,
+			EnableCompression: *gzipFlag,
+			EnableCORS:        *corsFlag,
+			Quiet:             *quietFlag,
+			LogFormat:         *logFormatFlag,
+			ImmutablePrefixes: immPrefixes,
+			ProxyRules:        proxyFlags,
+			ProxyStrip:        *proxyStripFlag,
+			LBStrategy:        *lbStrategyFlag,
+			LBHealthPath:      *lbHealthPathFlag,
+			LBHealthInterval:  *lbHealthIntervalFlag,
+			RewriteSpecs:      rewriteFlags,
+			RatePerSec:        *rateFlag,
+			RateBurst:         *burstFlag,
+			TrustProxy:        *trustProxyFlag,
+			EnvPrefix:         *envPrefixFlag,
+			EnvGlobal:         *envGlobalFlag,
+			DebugHeaders:      *debugHeadersFlag,
+			Watch:             *watchFlag,
+			HTTPS:             *httpsFlag,
+			TLSCert:           *tlsCertFlag,
+			TLSKey:            *tlsKeyFlag,
 		}
+		if *configFlag != "" {
+			if err := applyConfigFile(*configFlag, flag.CommandLine, &c); err != nil {
+				return Config{}, fmt.Errorf("config %q: %w", *configFlag, err)
+			}
+		}
+		return c, nil
 	}
 
-	rt, err := NewServerRuntime(cfg)
+	cfg, err := buildConfigFromFlagsAndFile()
+	if err != nil {
+		if *validateFlag {
+			fmt.Fprintf(os.Stderr, "zerven validate failed: %v\n", err)
+			os.Exit(1)
+		}
+		log.Fatalf("%v", err)
+	}
+
+	if *validateFlag {
+		if vErr := ValidateConfig(cfg); vErr != nil {
+			fmt.Fprintf(os.Stderr, "zerven validate failed: %v\n", vErr)
+			os.Exit(1)
+		}
+		src := *configFlag
+		if src == "" {
+			src = "CLI flags"
+		}
+		fmt.Printf("zerven validate: configuration (%s) is valid (sites=%d pools=%d rewrites=%d)\n",
+			src, len(cfg.Sites), len(cfg.ProxyRules), len(cfg.RewriteSpecs))
+		return
+	}
+
+	rr, certSel, err := NewReloadableRuntime(cfg, defaultTLSReloadCheckInterval)
 	if err != nil {
 		log.Fatalf("startup error: %v", err)
 	}
-	defer rt.Close()
+	defer rr.Close()
 
 	srv := &http.Server{
 		Addr:              listenAddr,
-		Handler:           rt.Handler,
+		Handler:           rr,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -1081,11 +1159,15 @@ func main() {
 	}
 
 	scheme := "http"
-	useCertFiles := *tlsCertFlag != "" && *tlsKeyFlag != ""
+	useCertSelector := certSel != nil
 	var ephemeralInfo *EphemeralCertInfo
-	if useCertFiles {
+	if useCertSelector {
 		scheme = "https"
-		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		srv.TLSConfig = &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			NextProtos:     []string{"h2", "http/1.1"},
+			GetCertificate: rr.GetCertificate,
+		}
 	} else if cfg.HTTPS {
 		tlsCfg, certInfo, tlsErr := GenerateEphemeralTLSConfig()
 		if tlsErr != nil {
@@ -1099,15 +1181,43 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if hupCh := notifyReloadSignal(); hupCh != nil {
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-hupCh:
+					nextCfg, loadErr := buildConfigFromFlagsAndFile()
+					if loadErr != nil {
+						log.Printf("reload rejected (keeping active config): %v", loadErr)
+						continue
+					}
+					if reloadErr := rr.Reload(nextCfg); reloadErr != nil {
+						log.Printf("reload rejected (keeping active config): %v", reloadErr)
+						continue
+					}
+					log.Printf("reloaded configuration (sites=%d pools=%d rewrites=%d)",
+						len(nextCfg.Sites), len(nextCfg.ProxyRules), len(nextCfg.RewriteSpecs))
+				}
+			}
+		}()
+	}
+
 	displayAddr := listenAddr
 	if strings.HasPrefix(displayAddr, ":") {
 		displayAddr = "localhost" + displayAddr
 	}
-	absRoot, _ := filepath.Abs(cfg.RootDir)
+	absRoot := cfg.RootDir
+	if absRoot != "" {
+		absRoot, _ = filepath.Abs(cfg.RootDir)
+	} else if len(cfg.Sites) > 0 {
+		absRoot = fmt.Sprintf("[%d virtual hosts]", len(cfg.Sites))
+	}
 
 	go func() {
-		log.Printf("zerven v%s serving %s on %s://%s (spa=%v watch=%v rate=%.1f/s rewrites=%d pools=%d env=%q)",
-			version, absRoot, scheme, displayAddr, cfg.SPAMode, cfg.Watch, cfg.RatePerSec, len(cfg.RewriteSpecs), len(cfg.ProxyRules), cfg.EnvPrefix)
+		log.Printf("zerven v%s serving %s on %s://%s (spa=%v sites=%d watch=%v rate=%.1f/s rewrites=%d pools=%d env=%q)",
+			version, absRoot, scheme, displayAddr, cfg.SPAMode, len(cfg.Sites), cfg.Watch, cfg.RatePerSec, len(cfg.RewriteSpecs), len(cfg.ProxyRules), cfg.EnvPrefix)
 		if ephemeralInfo != nil {
 			portPart := ""
 			if idx := strings.LastIndex(listenAddr, ":"); idx >= 0 {
@@ -1125,9 +1235,7 @@ func main() {
 			}
 		}
 		var serveErr error
-		if useCertFiles {
-			serveErr = srv.ListenAndServeTLS(*tlsCertFlag, *tlsKeyFlag)
-		} else if cfg.HTTPS {
+		if useCertSelector || cfg.HTTPS {
 			serveErr = srv.ListenAndServeTLS("", "")
 		} else {
 			serveErr = srv.ListenAndServe()
