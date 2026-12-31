@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions, Architecture & Feedback (GitHub Discussions)
+    url: https://github.com/lwangapatrick/zerven/discussions
+    about: Ask questions about deploying zerven behind Traefik/Envoy/Cloudflare, on Linux VMs, or migrating from standalone NGINX.
+  - name: Migrating from Standalone NGINX Guide
+    url: https://github.com/lwangapatrick/zerven/blob/main/docs/MIGRATING_FROM_NGINX.md
+    about: Side-by-side directive mapping, 4-state `zerven from-nginx` auditor reference, and exclusion list.
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/lwangapatrick/zerven/security/policy
+    about: Please report security vulnerabilities privately via SECURITY.md rather than a public issue.

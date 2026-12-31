@@ -127,13 +127,133 @@ ZERVEN_VER="$("$TMP_DIR/zerven" -version)"
 
   if [ "$COMPARE_DOCKER" -eq 1 ] && command -v docker >/dev/null 2>&1; then
     echo "------------------------------------------------------------------------"
-    echo " Like-for-Like Container Image Footprint (Docker)"
+    echo " Like-for-Like Container Comparison (Same SPA Assets, Docker $(docker version --format '{{.Server.Version}}'))"
     echo "------------------------------------------------------------------------"
-    docker build -q -t zerven:bench-check . >/dev/null
+
+    # Build 3 minimal Docker images each baking in the EXACT same pre-compressed SPA dist/
+    cat <<'DEOF' > "$TMP_DIR/Dockerfile.zerven-app"
+FROM zerven:bench-base AS zbin
+FROM scratch
+COPY --from=zbin /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=zbin /zerven /zerven
+COPY dist /srv/www
+USER 65532:65532
+ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-quiet", "-port", "8080"]
+DEOF
+
+    cat <<'NEOF' > "$TMP_DIR/nginx.conf"
+worker_processes auto;
+events { worker_connections 1024; }
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log off;
+    sendfile on;
+    tcp_nopush on;
+    gzip on;
+    gzip_static on;
+    gzip_http_version 1.0;
+    server {
+        listen 8080;
+        root /usr/share/nginx/html;
+        location /healthz { return 200 "ok\n"; }
+        location / { try_files $uri $uri/ /index.html; }
+    }
+}
+NEOF
+    cat <<'DEOF' > "$TMP_DIR/Dockerfile.nginx-app"
+FROM nginx:alpine
+COPY nginx.conf /etc/nginx/nginx.conf
+COPY dist /usr/share/nginx/html
+DEOF
+
+    cat <<'CEOF' > "$TMP_DIR/Caddyfile"
+{
+    auto_https off
+    admin off
+}
+:8080 {
+    root * /srv/www
+    respond /healthz "ok" 200
+    encode gzip
+    try_files {path} /index.html
+    file_server {
+        precompressed br gzip
+    }
+}
+CEOF
+    cat <<'DEOF' > "$TMP_DIR/Dockerfile.caddy-app"
+FROM caddy:alpine
+COPY Caddyfile /etc/caddy/Caddyfile
+COPY dist /srv/www
+DEOF
+
+    docker build -q -t zerven:bench-base . >/dev/null
     docker pull -q nginx:alpine >/dev/null
     docker pull -q caddy:alpine >/dev/null
-    docker image inspect zerven:bench-check nginx:alpine caddy:alpine \
-      --format '{{.RepoTags}} -> {{.Size}} bytes (id={{.Id}})'
+    docker build -q -t zerven-spa:bench -f "$TMP_DIR/Dockerfile.zerven-app" "$TMP_DIR" >/dev/null
+    docker build -q -t nginx-spa:bench -f "$TMP_DIR/Dockerfile.nginx-app" "$TMP_DIR" >/dev/null
+    docker build -q -t caddy-spa:bench -f "$TMP_DIR/Dockerfile.caddy-app" "$TMP_DIR" >/dev/null
+
+    NGINX_VER="$(docker run --rm --entrypoint nginx nginx:alpine -v 2>&1)"
+    CADDY_VER="$(docker run --rm caddy:alpine caddy version 2>&1 | head -n1)"
+    echo "Server Versions   :"
+    echo "  - zerven        : ${ZERVEN_VER}"
+    echo "  - nginx:alpine  : ${NGINX_VER}"
+    echo "  - caddy:alpine  : ${CADDY_VER}"
+    echo ""
+    echo "Container Image Size (including identical built SPA assets):"
+    for img in zerven-spa:bench nginx-spa:bench caddy-spa:bench; do
+      SZ=$(docker image inspect "$img" --format '{{.Size}}')
+      SZ_MB=$(awk "BEGIN { printf \"%.2f\", $SZ / 1048576 }")
+      printf "  %-20s : %7s MB (%s bytes)\n" "$img" "$SZ_MB" "$SZ"
+    done
+    echo ""
+
+    bench_container() {
+      local cname="$1"
+      local img="$2"
+      local port="$3"
+      docker rm -f "$cname" >/dev/null 2>&1 || true
+      local t0
+      t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+      docker run -d --name "$cname" -p "127.0.0.1:${port}:8080" "$img" >/dev/null
+      local ready=0
+      for _ in $(seq 1 200); do
+        if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
+          ready=1
+          break
+        fi
+        sleep 0.02
+      done
+      if [ "$ready" -ne 1 ]; then
+        echo "ERROR: container $cname ($img) failed readiness check:" >&2
+        docker logs "$cname" >&2 || true
+        docker rm -f "$cname" >/dev/null 2>&1 || true
+        exit 1
+      fi
+      local t1
+      t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+      local start_ms=$((t1 - t0))
+      local idle_mem
+      idle_mem="$(docker stats --no-stream --format '{{.MemUsage}}' "$cname" | awk '{print $1}')"
+
+      echo "--- ${img} (container cold-start to 200: ${start_ms} ms | idle mem: ${idle_mem}) ---"
+      if command -v ab >/dev/null 2>&1; then
+        run_ab_workload "  Small HTML (/index.html)" "http://127.0.0.1:${port}/index.html" ""
+        run_ab_workload "  JS Bundle (.gz sidecar)" "http://127.0.0.1:${port}/assets/bundle.js" "gzip"
+        run_ab_workload "  Large Asset (512 KB raw)" "http://127.0.0.1:${port}/assets/large.bin" ""
+        local load_mem
+        load_mem="$(docker stats --no-stream --format '{{.MemUsage}}' "$cname" | awk '{print $1}')"
+        echo "  Post-load container memory: ${load_mem}"
+      fi
+      docker rm -f "$cname" >/dev/null 2>&1 || true
+    }
+
+    bench_container "zerven-bench" "zerven-spa:bench" "18771"
+    bench_container "nginx-bench"  "nginx-spa:bench"  "18772"
+    bench_container "caddy-bench"  "caddy-spa:bench"  "18773"
+    docker rmi -f zerven-spa:bench nginx-spa:bench caddy-spa:bench zerven:bench-base >/dev/null 2>&1 || true
   fi
 
   echo "------------------------------------------------------------------------"
