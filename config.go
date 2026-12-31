@@ -13,54 +13,34 @@ import (
 // The file describes server settings, not one-shot commands or the process
 // environment. Pointers distinguish omitted options from false, zero and "".
 type fileConfig struct {
-	RootDir           *string   `json:"root"`
-	SPAMode           *bool     `json:"spa"`
-	DirListing        *bool     `json:"list"`
-	EnableCompression *bool     `json:"gzip"`
-	EnableCORS        *bool     `json:"cors"`
-	Quiet             *bool     `json:"quiet"`
-	LogFormat         *string   `json:"log-format"`
-	ImmutablePrefixes *[]string `json:"immutable"`
-	ProxyRules        *[]string `json:"proxy"`
-	ProxyStrip        *bool     `json:"proxy-strip"`
-	LBStrategy        *string   `json:"lb-strategy"`
-	LBHealthPath      *string   `json:"lb-health-path"`
-	LBHealthInterval  *string   `json:"lb-health-interval"`
-	RewriteSpecs      *[]string `json:"rewrite"`
-	RatePerSec        *float64  `json:"rate"`
-	RateBurst         *int      `json:"burst"`
-	TrustProxy        *bool     `json:"trust-proxy"`
-	EnvPrefix         *string   `json:"env-prefix"`
-	EnvGlobal         *string   `json:"env-global"`
-	DebugHeaders      *bool     `json:"debug-headers"`
-	Watch             *bool     `json:"watch"`
-	HTTPS             *bool     `json:"https"`
+	RootDir           *string                `json:"root"`
+	SPAMode           *bool                  `json:"spa"`
+	DirListing        *bool                  `json:"list"`
+	EnableCompression *bool                  `json:"gzip"`
+	EnableCORS        *bool                  `json:"cors"`
+	Quiet             *bool                  `json:"quiet"`
+	LogFormat         *string                `json:"log-format"`
+	ImmutablePrefixes *[]string              `json:"immutable"`
+	ProxyRules        *[]string              `json:"proxy"`
+	ProxyStrip        *bool                  `json:"proxy-strip"`
+	LBStrategy        *string                `json:"lb-strategy"`
+	LBHealthPath      *string                `json:"lb-health-path"`
+	LBHealthInterval  *string                `json:"lb-health-interval"`
+	RewriteSpecs      *[]string              `json:"rewrite"`
+	RatePerSec        *float64               `json:"rate"`
+	RateBurst         *int                   `json:"burst"`
+	TrustProxy        *bool                  `json:"trust-proxy"`
+	EnvPrefix         *string                `json:"env-prefix"`
+	EnvGlobal         *string                `json:"env-global"`
+	DebugHeaders      *bool                  `json:"debug-headers"`
+	Watch             *bool                  `json:"watch"`
+	HTTPS             *bool                  `json:"https"`
+	TLSCert           *string                `json:"tls-cert"`
+	TLSKey            *string                `json:"tls-key"`
+	Sites             map[string]*fileConfig `json:"sites"`
 }
 
-func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-
-	var file *fileConfig
-	dec := json.NewDecoder(f)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&file); err != nil {
-		return err
-	}
-	if file == nil {
-		return errors.New("expected a JSON object")
-	}
-	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
-		return errors.New("expected only one JSON object")
-	}
-
-	// The CLI has already populated cfg with its defaults and explicit values.
-	// An explicit flag replaces the entire file option, including repeated rules.
-	explicit := make(map[string]bool)
-	flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+func applyFieldsToConfig(file *fileConfig, explicit map[string]bool, cfg *Config) error {
 	if file.LBHealthInterval != nil {
 		interval, err := time.ParseDuration(*file.LBHealthInterval)
 		if err != nil {
@@ -91,8 +71,84 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 	useFileValue(explicit["debug-headers"], &cfg.DebugHeaders, file.DebugHeaders)
 	useFileValue(explicit["watch"], &cfg.Watch, file.Watch)
 	useFileValue(explicit["https"], &cfg.HTTPS, file.HTTPS)
-	if flags.NArg() > 0 {
+	useFileValue(explicit["tls-cert"], &cfg.TLSCert, file.TLSCert)
+	useFileValue(explicit["tls-key"], &cfg.TLSKey, file.TLSKey)
+	return nil
+}
+
+func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	var file *fileConfig
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&file); err != nil {
+		return err
+	}
+	if file == nil {
+		return errors.New("expected a JSON object")
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("expected only one JSON object")
+	}
+
+	// The CLI has already populated cfg with its defaults and explicit values.
+	// An explicit flag replaces the entire file option, including repeated rules.
+	explicit := make(map[string]bool)
+	if flags != nil {
+		flags.Visit(func(fl *flag.Flag) { explicit[fl.Name] = true })
+	}
+	if err := applyFieldsToConfig(file, explicit, cfg); err != nil {
+		return err
+	}
+	if flags != nil && flags.NArg() > 0 {
 		cfg.RootDir = flags.Arg(0)
+	} else if len(file.Sites) > 0 && file.RootDir == nil && !explicit["root"] {
+		// When `sites` virtual hosts are defined without a top-level `root`,
+		// do not implicitly serve the current working directory for unknown Host headers.
+		cfg.RootDir = ""
+	}
+
+	if len(file.Sites) > 0 {
+		sites := make(map[string]Config, len(file.Sites))
+		noExplicit := map[string]bool{}
+		for hostKey, siteFC := range file.Sites {
+			if siteFC == nil {
+				return fmt.Errorf("sites[%q]: expected a JSON object", hostKey)
+			}
+			if len(siteFC.Sites) > 0 {
+				return fmt.Errorf("sites[%q]: nested sites are not supported", hostKey)
+			}
+			if _, err := normalizeSitePattern(hostKey); err != nil {
+				return err
+			}
+			siteCfg := Config{
+				EnableCompression: cfg.EnableCompression,
+				EnableCORS:        cfg.EnableCORS,
+				Quiet:             cfg.Quiet,
+				LogFormat:         cfg.LogFormat,
+				ImmutablePrefixes: append([]string(nil), cfg.ImmutablePrefixes...),
+				ProxyStrip:        cfg.ProxyStrip,
+				LBStrategy:        cfg.LBStrategy,
+				LBHealthPath:      cfg.LBHealthPath,
+				LBHealthInterval:  cfg.LBHealthInterval,
+				RatePerSec:        cfg.RatePerSec,
+				RateBurst:         cfg.RateBurst,
+				TrustProxy:        cfg.TrustProxy,
+				EnvGlobal:         cfg.EnvGlobal,
+				Environ:           cfg.Environ,
+				DebugHeaders:      cfg.DebugHeaders,
+			}
+			if err := applyFieldsToConfig(siteFC, noExplicit, &siteCfg); err != nil {
+				return fmt.Errorf("sites[%q]: %w", hostKey, err)
+			}
+			sites[hostKey] = siteCfg
+		}
+		cfg.Sites = sites
 	}
 	return nil
 }
