@@ -127,6 +127,24 @@ func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
 	return collected
 }
 
+// injectHeadScript inserts an early `<script>` snippet (such as `window.__ENV__`)
+// before `</head>`, or before `<body` / `<script` when `<head>` is omitted,
+// guaranteeing runtime variables exist before any body script executes.
+func injectHeadScript(rawHTML []byte, snippet string) []byte {
+	htmlStr := string(rawHTML)
+	lowerHTML := strings.ToLower(htmlStr)
+	if idx := strings.Index(lowerHTML, "</head>"); idx >= 0 {
+		return []byte(htmlStr[:idx] + snippet + htmlStr[idx:])
+	}
+	if idx := strings.Index(lowerHTML, "<body"); idx >= 0 {
+		return []byte(htmlStr[:idx] + snippet + htmlStr[idx:])
+	}
+	if idx := strings.Index(lowerHTML, "<script"); idx >= 0 {
+		return []byte(htmlStr[:idx] + snippet + htmlStr[idx:])
+	}
+	return []byte(snippet + htmlStr)
+}
+
 // BuildRuntimeEnvBundle prepares:
 //   - `/__env.js` (strict-CSP external script `window.<global>=Object.freeze({...});`)
 //   - An in-memory injected `/index.html` with `<script>window.<global>=Object.freeze({...});</script>`
@@ -153,18 +171,8 @@ func BuildRuntimeEnvBundle(indexHTMLPath, globalVar string, envMap map[string]st
 	if indexHTMLPath != "" {
 		if rawHTML, readErr := os.ReadFile(indexHTMLPath); readErr == nil {
 			inlineTag := "<script>" + strings.TrimSpace(jsSnippet) + "</script>"
-			htmlStr := string(rawHTML)
-			lowerHTML := strings.ToLower(htmlStr)
-
-			var injected string
-			if idx := strings.Index(lowerHTML, "</head>"); idx >= 0 {
-				injected = htmlStr[:idx] + inlineTag + htmlStr[idx:]
-			} else if idx := strings.Index(lowerHTML, "<body"); idx >= 0 {
-				injected = htmlStr[:idx] + inlineTag + htmlStr[idx:]
-			} else {
-				injected = inlineTag + htmlStr
-			}
-			htmlAsset = buildInMemoryAsset([]byte(injected), "text/html; charset=utf-8", "no-cache")
+			injected := injectHeadScript(rawHTML, inlineTag)
+			htmlAsset = buildInMemoryAsset(injected, "text/html; charset=utf-8", "no-cache")
 		}
 	}
 	return jsAsset, htmlAsset, nil

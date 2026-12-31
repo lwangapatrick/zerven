@@ -175,15 +175,15 @@ func (fw *FileWatcher) ServeSSE(w http.ResponseWriter, r *http.Request, enableCO
 	}
 }
 
-// injectHTMLSnippetBeforeBodyOrHeadEnd inserts `snippet` right before `</head>` or `</body>`
-// (or appends it if neither closing tag exists), purely in RAM with zero disk writes.
-func injectHTMLSnippet(rawHTML []byte, snippet string) []byte {
+// injectReloadScript inserts the live-reload SSE listener right before `</body>`
+// (or before `</head>` / at the end of minimal HTML fragments), purely in RAM.
+func injectReloadScript(rawHTML []byte, snippet string) []byte {
 	htmlStr := string(rawHTML)
 	lower := strings.ToLower(htmlStr)
-	if idx := strings.Index(lower, "</head>"); idx >= 0 {
+	if idx := strings.Index(lower, "</body>"); idx >= 0 {
 		return []byte(htmlStr[:idx] + snippet + htmlStr[idx:])
 	}
-	if idx := strings.Index(lower, "</body>"); idx >= 0 {
+	if idx := strings.Index(lower, "</head>"); idx >= 0 {
 		return []byte(htmlStr[:idx] + snippet + htmlStr[idx:])
 	}
 	return []byte(htmlStr + snippet)

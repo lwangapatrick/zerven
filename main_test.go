@@ -196,6 +196,24 @@ func TestStaticVsSPAModeAndDirListing(t *testing.T) {
 		t.Fatalf("missing /assets/* chunk returned %d in SPA mode, want strict 404", recMissingChunk.Code)
 	}
 
+	// Missing root-level static assets (/favicon.ico, /sw.js, /manifest.json, /robots.txt) MUST also return 404!
+	for _, missingAsset := range []string{"/favicon.ico", "/sw.js", "/manifest.json", "/robots.txt"} {
+		recAsset := httptest.NewRecorder()
+		spaH.ServeHTTP(recAsset, httptest.NewRequest(http.MethodGet, missingAsset, nil))
+		if recAsset.Code != http.StatusNotFound {
+			t.Fatalf("missing static asset %s returned %d in SPA mode, want strict 404", missingAsset, recAsset.Code)
+		}
+	}
+
+	// Dot-containing client routes (/users/john.doe) and .html virtual routes MUST still fall back to index.html!
+	for _, clientRoute := range []string{"/users/john.doe", "/releases/v1.3.1", "/legacy/about.html"} {
+		recRoute := httptest.NewRecorder()
+		spaH.ServeHTTP(recRoute, httptest.NewRequest(http.MethodGet, clientRoute, nil))
+		if recRoute.Code != http.StatusOK || !strings.Contains(recRoute.Body.String(), "<h1>Home</h1>") {
+			t.Fatalf("SPA client route %s returned %d, want 200 index.html", clientRoute, recRoute.Code)
+		}
+	}
+
 	recList := httptest.NewRecorder()
 	spaH.ServeHTTP(recList, httptest.NewRequest(http.MethodGet, "/docs/", nil))
 	if recList.Code != http.StatusOK || !strings.Contains(recList.Body.String(), "guide.txt") {
@@ -714,6 +732,21 @@ func TestLiveWatchSSEReloadAndDynamicHTMLInjection(t *testing.T) {
 	if !strings.Contains(s2, "Hello v2 updated live") || !strings.Contains(s2, "PUBLIC_MODE") || !strings.Contains(s2, liveReloadEndpoint) {
 		t.Fatalf("reloaded watch HTML did not reflect disk edit: %q", s2)
 	}
+
+	// 4. Regression: HTML without <head> must still define window.__ENV__ BEFORE any <script> inside <body>!
+	writeTestFile(t, root, "index.html", "<!doctype html><html><body><script>window.api=window.__ENV__.PUBLIC_MODE;</script></body></html>")
+	resp3, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	s3 := string(body3)
+	envIdx := strings.Index(s3, "window.__ENV__=")
+	bodyScriptIdx := strings.Index(s3, "window.api=")
+	if envIdx < 0 || bodyScriptIdx < 0 || envIdx > bodyScriptIdx {
+		t.Fatalf("headless HTML injected window.__ENV__ (%d) after body script (%d): %q", envIdx, bodyScriptIdx, s3)
+	}
 }
 
 func TestEphemeralInMemoryTLSGeneration(t *testing.T) {
@@ -768,6 +801,11 @@ func TestEphemeralInMemoryTLSGeneration(t *testing.T) {
 	}
 	if resp.Header.Get("Strict-Transport-Security") == "" {
 		t.Fatal("expected Strict-Transport-Security HSTS header on HTTPS response")
+	}
+
+	// Loopback self-healthcheck (`zerven -probe https://127.0.0.1:<port>/healthz`) succeeds against ephemeral self-signed TLS
+	if err := RunHealthProbe("https://"+rawLn.Addr().String()+"/healthz", 2*time.Second); err != nil {
+		t.Fatalf("RunHealthProbe over loopback ephemeral HTTPS failed: %v", err)
 	}
 }
 
