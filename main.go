@@ -101,38 +101,40 @@ func (m *multiFlag) Set(v string) error {
 }
 
 type Config struct {
-	RootDir               string
-	SPAMode               bool
-	DirListing            bool
-	AllowDotfiles         bool
-	EnableCompression     bool
-	EnableCORS            bool
-	Quiet                 bool
-	LogFormat             string
-	ImmutablePrefixes     []string
-	ProxyRules            []string
-	ProxyStrip            bool
-	LBStrategy            string
-	LBHealthPath          string
-	LBHealthInterval      time.Duration
-	RewriteSpecs          []string
-	RatePerSec            float64
-	RateBurst             int
-	TrustProxy            bool
-	TrustedProxies        []string
-	MaxBodyBytes          int64
-	MaxBodyBytesUnlimited bool // True only when -max-body-bytes 0 or "max-body-bytes": 0 is explicitly set
-	EnvPrefix             string
-	EnvGlobal             string
-	Environ               []string
-	DebugHeaders          bool              // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
-	Watch                 bool              // Opt-in live browser auto-reload via SSE (/__zerven_reload)
-	WatchInterval         time.Duration     // Optional poll interval override for tests (defaults to 350ms)
-	HTTPS                 bool              // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
-	TLSCert               string            // Optional TLS certificate PEM path (hot-reloaded on mtime change)
-	TLSKey                string            // Optional TLS private key PEM path (hot-reloaded on mtime change)
-	BasicAuthSpecs        []string          // Optional constant-time HTTP Basic Auth rules (`[/prefix/=]user:<hash>`)
-	Sites                 map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
+	RootDir                string
+	SPAMode                bool
+	DirListing             bool
+	AllowDotfiles          bool
+	EnableCompression      bool
+	EnableCORS             bool
+	Quiet                  bool
+	LogFormat              string
+	ImmutablePrefixes      []string
+	ProxyRules             []string
+	ProxyStrip             bool
+	LBStrategy             string
+	LBHealthPath           string
+	LBHealthInterval       time.Duration
+	RewriteSpecs           []string
+	RatePerSec             float64
+	RateBurst              int
+	TrustProxy             bool
+	TrustedProxies         []string
+	MaxBodyBytes           int64
+	MaxBodyBytesUnlimited  bool // True only when -max-body-bytes 0 or "max-body-bytes": 0 is explicitly set
+	EnvPrefix              string
+	EnvGlobal              string
+	Environ                []string
+	DebugHeaders           bool              // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
+	Watch                  bool              // Opt-in live browser auto-reload via SSE (/__zerven_reload)
+	WatchInterval          time.Duration     // Optional poll interval override for tests (defaults to 350ms)
+	StreamWriteIdleTimeout time.Duration     // Optional per-write sliding deadline override for tests (defaults to 60s)
+	StreamReadIdleTimeout  time.Duration     // Optional per-read sliding deadline override for tests (defaults to 30s)
+	HTTPS                  bool              // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
+	TLSCert                string            // Optional TLS certificate PEM path (hot-reloaded on mtime change)
+	TLSKey                 string            // Optional TLS private key PEM path (hot-reloaded on mtime change)
+	BasicAuthSpecs         []string          // Optional constant-time HTTP Basic Auth rules (`[/prefix/=]user:<hash>`)
+	Sites                  map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
 }
 
 type ServerRuntime struct {
@@ -668,6 +670,12 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 		return
 	}
 
+	writeIdle := cfg.StreamWriteIdleTimeout
+	if writeIdle <= 0 {
+		writeIdle = proxyStreamWriteIdleTimeout
+	}
+	outW := newSlidingWriteDeadlineWriter(w, writeIdle)
+
 	if compressible {
 		candidates := acceptedEncodings(r)
 		gzipAccepted := false
@@ -684,9 +692,9 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 					h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
 					h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
 					setNote(w, cand.name+"-sidecar")
-					w.WriteHeader(http.StatusOK)
+					outW.WriteHeader(http.StatusOK)
 					if r.Method != http.MethodHead {
-						_, _ = io.Copy(w, scFile)
+						_, _ = io.Copy(outW, scFile)
 					}
 					return
 				}
@@ -704,11 +712,11 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 			h.Set("Content-Encoding", "gzip")
 			h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
 			setNote(w, "gzip-live")
-			w.WriteHeader(http.StatusOK)
+			outW.WriteHeader(http.StatusOK)
 			if r.Method == http.MethodHead {
 				return
 			}
-			_ = streamLiveGzip(w, rawFile)
+			_ = streamLiveGzip(outW, rawFile)
 			return
 		}
 	}
@@ -731,7 +739,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 		return
 	}
 	defer func() { _ = rawFile.Close() }()
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), rawFile)
+	http.ServeContent(outW, r, fi.Name(), fi.ModTime(), rawFile)
 }
 
 func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
@@ -809,6 +817,8 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		up.TrustedNets = trustedNets
 		up.MaxBodyBytes = cfg.MaxBodyBytes
 		up.MaxBodyBytesUnlimited = cfg.MaxBodyBytesUnlimited
+		up.WriteIdleTimeout = cfg.StreamWriteIdleTimeout
+		up.ReadIdleTimeout = cfg.StreamReadIdleTimeout
 	})
 	if err != nil {
 		return nil, err
