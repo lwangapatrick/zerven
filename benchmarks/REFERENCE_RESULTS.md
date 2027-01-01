@@ -1,6 +1,6 @@
-# Reproducible Like-for-Like Benchmark Reference (`zerven` vs `nginx:alpine` vs `caddy:alpine`)
+# Single-Machine Reproducible Benchmark Reference Run (`zerven` vs `nginx:alpine` vs `caddy:alpine`)
 
-Generated via [`./benchmarks/shootout.sh --compare-docker`](./shootout.sh). Anyone can reproduce this run on their own hardware in under two minutes with Docker and ApacheBench (`ab`) installed.
+This document records **one reproducible single-machine reference run** captured via [`./benchmarks/shootout.sh --compare-docker`](./shootout.sh) on macOS / Docker Desktop (`Apple M3 Pro`), not a multi-host Linux production benchmark. Run `./benchmarks/shootout.sh --compare-docker` on your own target Linux VM or host to measure variance, CPU, and workload behaviour on your hardware.
 
 ---
 

@@ -1,6 +1,6 @@
 # `zerven` — Zero-Dependency, Zero-OS (`FROM scratch`) Static & SPA Server
 
-[![CI & Zero-CVE Security Gate](https://github.com/lwangapatrick/zerven/actions/workflows/ci.yml/badge.svg)](https://github.com/lwangapatrick/zerven/actions/workflows/ci.yml)
+[![CI & Container Security Scan](https://github.com/lwangapatrick/zerven/actions/workflows/ci.yml/badge.svg)](https://github.com/lwangapatrick/zerven/actions/workflows/ci.yml)
 [![golangci-lint](https://github.com/lwangapatrick/zerven/actions/workflows/golangci-lint.yml/badge.svg)](https://github.com/lwangapatrick/zerven/actions/workflows/golangci-lint.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/lwangapatrick/zerven.svg)](https://pkg.go.dev/github.com/lwangapatrick/zerven)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -22,7 +22,7 @@
 | **Third-party library dependencies** | C `openssl`, `pcre2`, `zlib`, `musl` | `200+` Go modules | **`0` (`100%` Go stdlib)** |
 | **Chunk-safe SPA routing (strict `404` on rotated `/assets/*.js`)** | Manual regex config | Manual `Caddyfile` matchers | **Built-in (`-spa`)** |
 | **RAM-only runtime `PUBLIC_*` `ENV` injection (`readOnlyRootFilesystem: true`)** | Needs `/bin/sh` + writable `envsubst` | Not built-in | **Built-in (`-env-prefix PUBLIC_` + `/__env.js`)** |
-| **Pre-compressed `.br` + `.zst` + `.gz` build & zero-CPU serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
+| **Pre-compressed `.br` + `.zst` + `.gz` build & sidecar serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
 | **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
 | **Per-IP rate-limiting & `/api/` failover pools (WebSockets, SSE, prefix strip & `Host` SNI)** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`, `-proxy-strip`)** |
 | **Live browser auto-reload & OS-trusted local HTTPS (`zerven trust`)** | Needs external tools + OpenSSL / `mkcert` | `45 MB` binary (`200+` deps) | **Built-in (`-watch`, `-https`, `zerven trust`)** |
@@ -36,7 +36,7 @@
 `zerven` replaces **standalone NGINX**—not cluster-wide Kubernetes Ingress controllers:
 
 - **Inside Containers Behind Traefik, Envoy, Cloudflare, or AWS ALB (Ideal):** Use Traefik or Envoy Gateway at the Kubernetes cluster edge, and run `zerven` **inside your frontend/SPA pods** instead of `nginx:alpine` to eliminate OS/C-library CVE churn, `/bin/sh` entrypoints, and rotated-chunk white screens. *(Example: **[examples/Dockerfile.spa](examples/Dockerfile.spa)**)*
-- **On Linux VMs & Bare-Metal Servers (Ideal):** Drop in a single static binary or `.deb`/`.rpm` package (`zerven -config zerven.json`) to serve multiple virtual-hosted domains (`"sites"`), auto-reload renewed Certbot Let's Encrypt certificates without restarts, validate & hot-reload routes via `SIGHUP` (`zerven validate && systemctl reload zerven`), and audit/convert existing NGINX configs (`zerven from-nginx`). *(Example: **[examples/vm-systemd-vhosts/](examples/vm-systemd-vhosts/README.md)** & **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)**)*
+- **On Linux VMs & Bare-Metal Servers (Ideal):** Drop in a single static binary or `.deb`/`.rpm` package (`zerven -config zerven.json`) to serve multiple virtual-hosted domains (`"sites"`), load `0600 root:root` Certbot Let's Encrypt keys securely via `systemd` `LoadCredential=` (with a 1-line renewal restart hook, or automatic `mtime` reload when PEM files are directly readable), validate & reload routes via `SIGHUP` (`sudo zerven validate && sudo systemctl reload zerven`), and audit/convert existing NGINX configs (`zerven from-nginx`). *(Example: **[examples/vm-systemd-vhosts/](examples/vm-systemd-vhosts/README.md)** & **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)**)*
 - **Local & LAN Mobile Development (Ideal):** Run `zerven trust` once for a trusted browser padlock across `localhost` and Wi-Fi LAN IPs (`-https`) with zero-dependency SSE live reload (`-watch`). *(Example: **[examples/local-dev/](examples/local-dev/README.md)**)*
 
 ### When to Stay on NGINX or Caddy & Known Limitations
@@ -174,8 +174,8 @@ Startup messages keep their usual text format.
 `-proxy /prefix/=http://host1:port[,http://host2:port]` turns `zerven` into a single-binary static frontend + backend API gateway with zero external config files:
 
 - **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
-- **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) and clears static-server socket write deadlines on proxied streams so long-lived connections never drop at 60s.
-- **Spoofing-Safe `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP` & Upstream `Host`/SNI Alignment:** Aligns the outbound `Host` header with the upstream target host while preserving the client host in `X-Forwarded-Host`, setting `X-Real-IP` to the peer address, and deriving `X-Forwarded-Proto` (`http` / `https`) from the live connection. Pass `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` (or `-trust-proxy` inside isolated cluster pods) to accept upstream proxy headers only from trusted L7 hops, and `-max-body-bytes` to cap proxied request bodies.
+- **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) and clears static-server socket write deadlines on proxied streams so long-lived streams do not hit the 60s static-file write timeout.
+- **Trusted-Proxy-Gated `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP` & Upstream `Host`/SNI Alignment:** Aligns the outbound `Host` header with the upstream target host while preserving the client host in `X-Forwarded-Host`, setting `X-Real-IP` to the peer address, stripping untrusted client-supplied forwarding headers (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`, `X-Original-URL`), and deriving `X-Forwarded-Proto` (`http` / `https`) from the live connection. Pass `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` to accept upstream proxy headers only from listed L7 CIDR hops, and `-max-body-bytes` to cap proxied request bodies.
 - **Optional Path-Prefix Stripping (`-proxy-strip` or `strip:`):** Pass `-proxy-strip` globally (or prefix an individual rule with `strip:/api/=https://api.example.com`) to rewrite `/api/users?page=2` → `/users?page=2` upstream (Nginx trailing-slash `proxy_pass` behavior).
 - **Active Health Checks & Safe Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover strictly on bodyless idempotent requests before any response byte is written, and background `-lb-health-path /healthz` probes.
 
@@ -188,7 +188,7 @@ Startup messages keep their usual text format.
 
 ## 3. Production `FROM scratch` Docker Template for Any SPA
 
-Run **`zerven init`** inside any Vite, Next.js static export, Astro, Create React App, Angular, or static HTML project to auto-generate a tailored `Dockerfile`, `.dockerignore`, and `zerven.json` in one command—or copy [examples/Dockerfile.spa](examples/Dockerfile.spa) directly:
+Run **`zerven init`** inside any Vite, Next.js static export, Astro, Create React App, Angular, or static HTML project directory to generate a starter `Dockerfile`, `.dockerignore`, and `zerven.json`—or copy [examples/Dockerfile.spa](examples/Dockerfile.spa) directly:
 
 ```dockerfile
 FROM ghcr.io/lwangapatrick/zerven:latest AS zerven-bin
@@ -214,11 +214,11 @@ ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8
 
 ---
 
-## 4. Supply-Chain Verification & Reproducible Benchmarks
+## 4. Supply-Chain Verification & Reproducible Benchmark Reference Run
 
-`zerven`'s primary case is **operational footprint & supply-chain reduction** (`FROM scratch`, `0` OS packages, `0` third-party Go modules), backed by a like-for-like container benchmark you can rerun on your own hardware via [`./benchmarks/shootout.sh --compare-docker`](benchmarks/shootout.sh) (full raw methodology and numbers in **[benchmarks/REFERENCE_RESULTS.md](benchmarks/REFERENCE_RESULTS.md)**):
+`zerven`'s primary case is **operational footprint & supply-chain reduction** (`FROM scratch`, `0` OS packages, `0` third-party Go modules). The table below reports **one single-machine reproducible reference run** on Apple M3 Pro / Docker Desktop 29.3.1 generated via [`./benchmarks/shootout.sh --compare-docker`](benchmarks/shootout.sh) (full methodology, caveats, and reproduction commands in **[benchmarks/REFERENCE_RESULTS.md](benchmarks/REFERENCE_RESULTS.md)**):
 
-| Like-for-Like SPA Container Metric (Apple M3 Pro, Docker 29.3.1, identical SPA assets) | `zerven v1.7.0` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
+| Single-Run Reference Comparison (Apple M3 Pro, macOS Docker Desktop 29.3.1, identical SPA assets) | `zerven` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
 | :--- | :--- | :--- | :--- |
 | **Container image size (including built SPA)** | **`8.55 MB`** | `65.82 MB` (`7.7×`) | `60.23 MB` (`7.0×`) |
 | **OS packages / shell / third-party dependencies** | **`0` OS pkgs · `0` `go.mod` deps** | Alpine + `/bin/sh` + C libs | Alpine + `/bin/sh` + Go deps |

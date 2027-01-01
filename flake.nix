@@ -16,7 +16,7 @@
         in {
           default = pkgs.buildGoModule {
             pname = "zerven";
-            version = "1.8.0";
+            version = "1.9.0";
             src = self;
             vendorHash = null;
             env.CGO_ENABLED = 0;

@@ -33,13 +33,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	version           = "1.8.0"
+	version           = "1.9.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -134,18 +134,79 @@ type Config struct {
 }
 
 type ServerRuntime struct {
-	Handler  http.Handler
-	inflight atomic.Int64
-	limiter  *RateLimiter
-	pools    []*UpstreamPool
-	watcher  *FileWatcher
-	children []*ServerRuntime
+	Handler   http.Handler
+	drainMu   sync.Mutex
+	draining  bool
+	inflight  int64
+	drainCond *sync.Cond
+	limiter   *RateLimiter
+	pools     []*UpstreamPool
+	watcher   *FileWatcher
+	children  []*ServerRuntime
+}
+
+func (sr *ServerRuntime) tryAcquireRequest() bool {
+	if sr == nil {
+		return false
+	}
+	sr.drainMu.Lock()
+	if sr.draining {
+		sr.drainMu.Unlock()
+		return false
+	}
+	sr.inflight++
+	sr.drainMu.Unlock()
+	return true
+}
+
+func (sr *ServerRuntime) releaseRequest() {
+	if sr == nil {
+		return
+	}
+	sr.drainMu.Lock()
+	sr.inflight--
+	if sr.inflight <= 0 && sr.drainCond != nil {
+		sr.drainCond.Broadcast()
+	}
+	sr.drainMu.Unlock()
+}
+
+func (sr *ServerRuntime) waitAndClose(maxWait time.Duration) {
+	if sr == nil {
+		return
+	}
+	sr.drainMu.Lock()
+	sr.draining = true
+	if sr.drainCond == nil {
+		sr.drainCond = sync.NewCond(&sr.drainMu)
+	}
+	if maxWait > 0 && sr.inflight > 0 {
+		timer := time.AfterFunc(maxWait, func() {
+			sr.drainMu.Lock()
+			sr.drainCond.Broadcast()
+			sr.drainMu.Unlock()
+		})
+		defer timer.Stop()
+		deadline := time.Now().Add(maxWait)
+		for sr.inflight > 0 && time.Now().Before(deadline) {
+			sr.drainCond.Wait()
+		}
+	}
+	sr.drainMu.Unlock()
+	sr.closeResources()
 }
 
 func (sr *ServerRuntime) Close() {
 	if sr == nil {
 		return
 	}
+	sr.drainMu.Lock()
+	sr.draining = true
+	sr.drainMu.Unlock()
+	sr.closeResources()
+}
+
+func (sr *ServerRuntime) closeResources() {
 	sr.limiter.Close()
 	sr.watcher.Close()
 	for _, p := range sr.pools {
@@ -554,6 +615,9 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	if err != nil {
 		return nil, err
 	}
+	if cfg.TrustProxy && len(trustedNets) == 0 {
+		log.Printf("security warning: -trust-proxy trusts X-Forwarded-* headers from all peers; prefer -trusted-proxies <CIDR,...> whenever zerven is directly reachable")
+	}
 
 	rewrites, err := ParseRewriteRules(cfg.RewriteSpecs)
 	if err != nil {
@@ -644,8 +708,22 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			return
 		}
 
-		// 1. Per-IP token-bucket rate limiter (exempting /healthz probes)
-		if limiter != nil && rawPath != "/healthz" {
+		// 0. Handle /healthz probes immediately BEFORE rewrites or proxies so /healthz
+		// can never be rewritten into an auth-protected or proxied route.
+		if path.Clean("/"+rawPath) == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			setNote(w, "healthz")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, "ok\n")
+			}
+			return
+		}
+
+		// 1. Per-IP token-bucket rate limiter
+		if limiter != nil {
 			allowed, remaining, retryAfter := limiter.Allow(r)
 			limiter.WriteRateHeaders(w.Header(), remaining)
 			if !allowed {
@@ -658,8 +736,8 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			}
 		}
 
-		// 1b. Constant-time HTTP Basic Auth guard (exempting /healthz probes)
-		if authGuard != nil && !authGuard.Authorize(r) {
+		// 1b. Pre-rewrite HTTP Basic Auth check (protects external path prefixes before redirects/rewrites)
+		if authGuard != nil && !authGuard.AuthorizePath(r, rawPath) {
 			writeBasicAuthChallenge(w, r, cfg.EnableCORS)
 			return
 		}
@@ -679,6 +757,12 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 				setNote(w, "rewrite:"+target)
 				rawPath = target
 				r.URL.Path = target
+				// Re-verify Basic Auth against the final rewritten destination path so a public
+				// URL can never rewrite into a protected prefix (e.g. ^/open$=/admin/secret) unchecked!
+				if authGuard != nil && !authGuard.AuthorizePath(r, path.Clean("/"+rawPath)) {
+					writeBasicAuthChallenge(w, r, cfg.EnableCORS)
+					return
+				}
 			}
 		}
 
@@ -849,7 +933,8 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			if rec.note != "" {
 				note = " [" + rec.note + "]"
 			}
-			log.Printf("%s %d %s (%d B)%s %s", r.Method, rec.status, r.URL.RequestURI(), rec.bytes, note, time.Since(start).Round(time.Microsecond))
+			// Omit raw query strings in both text and JSON access logs so query tokens/codes never leak to stderr.
+			log.Printf("%s %d %s (%d B)%s %s", r.Method, rec.status, requestPath, rec.bytes, note, time.Since(start).Round(time.Microsecond))
 		})
 	}
 
@@ -1211,10 +1296,11 @@ func main() {
 
 	if *serviceFlag {
 		exePath, _ := os.Executable()
-		var tlsFiles, rootDirs []string
-		if svcCfg, svcErr := buildConfigFromFlagsAndFile(); svcErr == nil {
-			tlsFiles, rootDirs = collectConfigTLSAndRootPaths(svcCfg)
+		svcCfg, svcErr := buildConfigFromFlagsAndFile()
+		if svcErr != nil {
+			log.Fatalf("service failed: %v", svcErr)
 		}
+		tlsFiles, rootDirs := collectConfigTLSAndRootPaths(svcCfg, *configFlag)
 		unit := GenerateSystemdUnit(ServiceOptions{
 			BinaryPath: exePath,
 			ConfigPath: *configFlag,
