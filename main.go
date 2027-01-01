@@ -104,6 +104,7 @@ type Config struct {
 	RootDir               string
 	SPAMode               bool
 	DirListing            bool
+	AllowDotfiles         bool
 	EnableCompression     bool
 	EnableCORS            bool
 	Quiet                 bool
@@ -559,6 +560,26 @@ func matchesAnyRoutePrefix(cp CanonicalPath, prefixes []RoutePrefix) bool {
 	return false
 }
 
+// isBlockedDotPath reports whether cp contains any dot-prefixed path segment
+// (such as `/.env`, `/.git/config`, or `/sub/.hidden/x`), allowing RFC 8615
+// `/.well-known/...` entries unless a nested segment inside `/.well-known` starts with `.`.
+func isBlockedDotPath(cp CanonicalPath) bool {
+	clean := cp.Clean()
+	if clean == "/" {
+		return false
+	}
+	segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	for i, seg := range segs {
+		if i == 0 && seg == ".well-known" {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func writeNotFound(w http.ResponseWriter, r *http.Request, enableCORS bool) {
 	setSecurityHeaders(w.Header(), r, enableCORS)
 	w.Header().Set("Cache-Control", "no-store")
@@ -567,7 +588,7 @@ func writeNotFound(w http.ResponseWriter, r *http.Request, enableCORS bool) {
 	_, _ = io.WriteString(w, "404 page not found\n")
 }
 
-func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal string, cp CanonicalPath, enableCORS bool) {
+func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal string, cp CanonicalPath, enableCORS, allowDotfiles bool) {
 	cleanPath := cp.Clean()
 	entries, err := os.ReadDir(dirReal)
 	if err != nil {
@@ -604,6 +625,9 @@ func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal stri
 	for _, e := range entries {
 		name := e.Name()
 		if isSidecarPath("/" + name) {
+			continue
+		}
+		if !allowDotfiles && strings.HasPrefix(name, ".") && (cleanPath != "/" || name != ".well-known") {
 			continue
 		}
 		display := name
@@ -931,6 +955,11 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			return
 		}
 
+		if !cfg.AllowDotfiles && isBlockedDotPath(cp) {
+			writeNotFound(w, r, cfg.EnableCORS)
+			return
+		}
+
 		if matchesAnyRoutePrefix(cp, immutablePrefixes) {
 			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, cp); ok {
 				serveStaticFile(w, r, fp, fi, "public, max-age=31536000, immutable", cfg)
@@ -979,7 +1008,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 					return
 				}
 				if cfg.DirListing {
-					renderDirectoryListing(w, r, resolvedPath, cp, cfg.EnableCORS)
+					renderDirectoryListing(w, r, resolvedPath, cp, cfg.EnableCORS, cfg.AllowDotfiles)
 					return
 				}
 			}
@@ -1132,6 +1161,7 @@ func main() {
 	addrFlag := flag.String("addr", "", "Explicit bind address, e.g. 127.0.0.1:8080 or :8080")
 	spaFlag := flag.Bool("spa", false, "Enable chunk-safe SPA mode (fallback unknown routes to /index.html)")
 	listFlag := flag.Bool("list", false, "Enable HTML directory listing when index.html is absent")
+	dotfilesFlag := flag.Bool("dotfiles", false, "Allow serving and listing dotfiles/directories outside /.well-known/")
 	gzipFlag := flag.Bool("gzip", true, "Serve .br/.zst/.gz sidecars + pooled stdlib live gzip")
 	corsFlag := flag.Bool("cors", false, "Add permissive CORS headers (Access-Control-Allow-Origin: *)")
 	quietFlag := flag.Bool("quiet", false, "Disable per-request access logs (recommended for benchmarks)")
@@ -1339,6 +1369,7 @@ func main() {
 			RootDir:               rootDir,
 			SPAMode:               *spaFlag,
 			DirListing:            *listFlag,
+			AllowDotfiles:         *dotfilesFlag,
 			EnableCompression:     *gzipFlag,
 			EnableCORS:            *corsFlag,
 			Quiet:                 *quietFlag,

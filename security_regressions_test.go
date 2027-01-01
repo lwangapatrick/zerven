@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -498,5 +499,99 @@ func TestHSTSDisabledOnLocalHTTPSAndLoopbackButPresentOnTLSCertDomain(t *testing
 	})
 	if got := recDomain.Header().Get("Strict-Transport-Security"); !strings.Contains(got, "max-age=63072000") {
 		t.Fatalf("configured TLS domain missing HSTS header: got %q", got)
+	}
+}
+
+func TestDotfilesDeniedByDefaultExceptWellKnownAndOptInRestoresAccess(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, ".env", "DB_PASSWORD=top-secret")
+	writeTestFile(t, root, ".git/config", "[core]\nrepositoryformatversion = 0")
+	writeTestFile(t, root, "sub/.hidden/x.txt", "hidden-sub")
+	writeTestFile(t, root, "sub/visible.txt", "visible-sub")
+	writeTestFile(t, root, ".well-known/security.txt", "Contact: mailto:security@example.com")
+	writeTestFile(t, root, ".well-known/.secret", "nested-dot-in-well-known")
+	writeTestFile(t, root, "admin/.env", "ADMIN_DOT_SECRET")
+
+	cred, err := HashBasicAuthPassword("ops", "dot-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default (`AllowDotfiles: false`), even with `-spa` and `-list` enabled:
+	hDefault, err := NewHandler(Config{
+		RootDir:        root,
+		SPAMode:        true,
+		DirListing:     true,
+		Quiet:          true,
+		BasicAuthSpecs: []string{"/admin/=" + cred},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, blocked := range []string{"/.env", "/.git/config", "/sub/.hidden/x.txt", "/.well-known/.secret"} {
+		rec := serveOnce(t, hDefault, "", blocked, nil)
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "secret") || strings.Contains(rec.Body.String(), "repositoryformatversion") {
+			t.Fatalf("GET %s by default: want 404, got %d %q", blocked, rec.Code, rec.Body.String())
+		}
+	}
+
+	// RFC 8615 `/.well-known/security.txt` stays accessible (200).
+	recWK := serveOnce(t, hDefault, "", "/.well-known/security.txt", nil)
+	if recWK.Code != http.StatusOK || !strings.Contains(recWK.Body.String(), "security@example.com") {
+		t.Fatalf("GET /.well-known/security.txt: want 200, got %d %q", recWK.Code, recWK.Body.String())
+	}
+
+	// Directory listings omit dot entries (`.env`, `.git`, `.hidden`), while keeping `.well-known/` at `/`.
+	recRootList := serveOnce(t, hDefault, "", "/", nil)
+	if recRootList.Code != http.StatusOK || strings.Contains(recRootList.Body.String(), ".env") || strings.Contains(recRootList.Body.String(), ".git") {
+		t.Fatalf("root directory listing leaked dot entries: %d %q", recRootList.Code, recRootList.Body.String())
+	}
+	if !strings.Contains(recRootList.Body.String(), ".well-known/") {
+		t.Fatalf("root directory listing omitted .well-known/: %q", recRootList.Body.String())
+	}
+	recSubList := serveOnce(t, hDefault, "", "/sub/", nil)
+	if recSubList.Code != http.StatusOK || strings.Contains(recSubList.Body.String(), ".hidden") || !strings.Contains(recSubList.Body.String(), "visible.txt") {
+		t.Fatalf("/sub/ directory listing unexpected: %d %q", recSubList.Code, recSubList.Body.String())
+	}
+
+	// Basic Auth still answers 401 (NOT 404) for a protected dot path so auth ordering never leaks existence!
+	if recUnauthDot := serveOnce(t, hDefault, "", "/admin/.env", nil); recUnauthDot.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated protected dotfile /admin/.env: want 401, got %d", recUnauthDot.Code)
+	}
+	withAuth := func(r *http.Request) { r.SetBasicAuth("ops", "dot-pw") }
+	if recAuthDot := serveOnce(t, hDefault, "", "/admin/.env", withAuth); recAuthDot.Code != http.StatusNotFound {
+		t.Fatalf("authenticated /admin/.env with AllowDotfiles=false: want 404, got %d", recAuthDot.Code)
+	}
+
+	// 2. Opt-in `"dotfiles": true` in zerven.json (inherited into sites[*]) restores dotfile serving and listing.
+	cfgPath := filepath.Join(t.TempDir(), "dotfiles.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"dotfiles": true,
+		"quiet": true,
+		"sites": {
+			"legacy.example.com": {
+				"root": "`+filepath.ToSlash(root)+`",
+				"list": true
+			}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var optInCfg Config
+	if err := applyConfigFile(cfgPath, flag.NewFlagSet("df", flag.ContinueOnError), &optInCfg); err != nil {
+		t.Fatalf("applyConfigFile(dotfiles): %v", err)
+	}
+	hOptIn, err := NewHandler(optInCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recEnv := serveOnce(t, hOptIn, "legacy.example.com", "/.env", nil)
+	if recEnv.Code != http.StatusOK || !strings.Contains(recEnv.Body.String(), "DB_PASSWORD=top-secret") {
+		t.Fatalf("opt-in dotfiles=true GET /.env: want 200, got %d %q", recEnv.Code, recEnv.Body.String())
+	}
+	recOptList := serveOnce(t, hOptIn, "legacy.example.com", "/", nil)
+	if !strings.Contains(recOptList.Body.String(), ".env") {
+		t.Fatalf("opt-in dotfiles=true directory listing omitted .env: %q", recOptList.Body.String())
 	}
 }

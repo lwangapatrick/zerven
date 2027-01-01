@@ -143,7 +143,7 @@ resolve relative to the directory containing `zerven.json`, while explicit CLI f
 use the current working directory. An explicit flag wins regardless of argument order. Passing
 `-rewrite` or `-proxy` replaces that entire list with the rules from the command line.
 
-Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
+Use the flag names without the dash: `root`, `spa`, `list`, `dotfiles`, `gzip`, `cors`, `quiet`,
 `log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
 `lb-health-interval`, `rewrite`, `basic-auth`, `rate`, `burst`, `trust-proxy`,
 `trusted-proxies`, `max-body-bytes`, `env-prefix`, `env-global`, `debug-headers`,
@@ -164,7 +164,7 @@ The path is the original request path before rewrites, without the query string.
 The timestamp is the UTC request start time and the duration is in microseconds.
 
 ```json
-{"ts":"2026-12-29T12:00:00Z","method":"GET","path":"/assets/app.js","status":200,"bytes":14280,"duration_us":184,"note":"br-sidecar"}
+{"ts":"2026-12-29T12:00:00Z","method":"GET","path":"/assets/app.js","status":200,"bytes":14280,"duration_us":184,"client_ip":"127.0.0.1","host":"localhost:3000","note":"br-sidecar"}
 ```
 
 The default is `-log-format text`. Use `-quiet` to disable access logs in either format.
