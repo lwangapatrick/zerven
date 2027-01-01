@@ -168,7 +168,7 @@ WORKDIR /srv/www
 COPY %s /srv/www
 RUN rm -f /srv/www/Dockerfile /srv/www/.dockerignore /srv/www/zerven.json
 COPY --from=zerven-bin /zerven /usr/local/bin/zerven
-RUN zerven -precompress /srv/www
+RUN zerven -precompress /srv/www && chmod -R a+rX /srv/www
 
 FROM scratch
 COPY --from=zerven-bin /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -192,7 +192,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 COPY --from=zerven-bin /zerven /usr/local/bin/zerven
-RUN zerven -precompress /app/%s
+RUN zerven -precompress /app/%s && chmod -R a+rX /app/%s
 
 FROM scratch
 COPY --from=zerven-bin /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -203,7 +203,7 @@ USER 65532:65532
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=2s --retries=3 CMD ["/zerven", "-probe"]
 ENTRYPOINT ["/zerven", "-config", "/zerven.json", "-port", "8080"]
-`, res.Framework, res.OutputDir, res.OutputDir)
+`, res.Framework, res.OutputDir, res.OutputDir, res.OutputDir)
 }
 
 const defaultDockerignore = `.git
