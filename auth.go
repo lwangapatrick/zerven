@@ -108,8 +108,9 @@ func (c basicAuthCredential) verify(user, pass string) bool {
 }
 
 type basicAuthScope struct {
-	prefix RoutePrefix
-	creds  []basicAuthCredential
+	prefix       RoutePrefix
+	foldedPrefix RoutePrefix // prefix under foldPathForScopeMatch, for fail-closed matching
+	creds        []basicAuthCredential
 }
 
 // BasicAuthGuard enforces constant-time HTTP Basic Authentication across `/` or
@@ -188,7 +189,11 @@ func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 
 	scopes := make([]basicAuthScope, 0, len(order))
 	for _, key := range order {
-		scopes = append(scopes, basicAuthScope{prefix: prefixMap[key], creds: byPrefix[key]})
+		scopes = append(scopes, basicAuthScope{
+			prefix:       prefixMap[key],
+			foldedPrefix: RoutePrefix{clean: foldPathForScopeMatch(prefixMap[key].Clean())},
+			creds:        byPrefix[key],
+		})
 	}
 	SortByRoutePrefixDesc(scopes, func(sc basicAuthScope) RoutePrefix { return sc.prefix })
 
@@ -291,9 +296,13 @@ func (g *BasicAuthGuard) AuthorizeCanonical(r *http.Request, cp CanonicalPath) (
 	if r == nil {
 		return false, true
 	}
+	// A scope also matches when the path only differs from it by spellings that a
+	// proxied backend or filesystem may treat as equal (`;params`, `..;`, letter case),
+	// so `/api/admin;x/users` or `/API/Admin/users` cannot slip past `/api/admin/`.
+	folded := CanonicalPath{clean: foldPathForScopeMatch(cp.Clean())}
 	var matched *basicAuthScope
 	for i := range g.scopes {
-		if g.scopes[i].prefix.Matches(cp) {
+		if g.scopes[i].prefix.Matches(cp) || g.scopes[i].foldedPrefix.Matches(folded) {
 			matched = &g.scopes[i]
 			break
 		}

@@ -173,3 +173,124 @@ func TestBasicAuthScopeNotBypassedByPathCase(t *testing.T) {
 		t.Fatalf("index: want 200 home, got %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestFoldPathForScopeMatch(t *testing.T) {
+	for in, want := range map[string]string{
+		"/":                           "/",
+		"/api/admin/users":            "/api/admin/users",
+		"/api/admin;x/users":          "/api/admin/users",
+		"/api/admin;jsessionid=1;b":   "/api/admin",
+		"/api/public/..;/admin/users": "/api/admin/users",
+		"/api/public/..;x=1/admin":    "/api/admin",
+		"/api/;/admin":                "/api/admin",
+		"/..;/..;/api/admin":          "/api/admin",
+		"/API/Admin/Users":            "/api/admin/users",
+		"/api/\u212Aey/\u017Fecret":   "/api/key/secret",
+		"/api/administrator":          "/api/administrator",
+		// Non-ASCII letters fold to the smallest rune of their case family; both spellings agree.
+		"/caf\u00C9/menu":     "/caf\u00C9/menu",
+		"/caf\u00E9/menu":     "/caf\u00C9/menu",
+		"/report-50%-off.pdf": "/report-50%-off.pdf",
+	} {
+		if got := foldPathForScopeMatch(in); got != want {
+			t.Errorf("foldPathForScopeMatch(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A path-scoped Basic Auth rule in front of a proxied backend must also cover the
+// spellings that backend may treat as the protected route.
+func TestBasicAuthScopeCoversBackendPathDifferentials(t *testing.T) {
+	var hits int
+	var lastPath, lastAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		lastPath, lastAuth = r.URL.Path, r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("upstream:" + r.URL.Path))
+	}))
+	defer upstream.Close()
+
+	root := t.TempDir()
+	writeTestFile(t, root, "index.html", "home")
+	cred, err := HashBasicAuthPassword("ops", "differential-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(Config{
+		RootDir:        root,
+		Quiet:          true,
+		ProxyRules:     []string{"/api/=" + upstream.URL},
+		BasicAuthSpecs: []string{"/api/admin/=" + cred, "/Reports/=" + cred},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, target := range []string{
+		"/api/admin/users",
+		"/api/admin;x/users",
+		"/api/admin;jsessionid=abc",
+		"/api/public/..;/admin/users",
+		"/api/public/..;x=1/admin/users",
+		"/api/;/admin/users",
+		"/api/ADMIN/users",
+		"/api/Admin;x/Users",
+		"/api/%61dmin/users",
+		"/reports/q4.pdf",
+		"/REPORTS;v=1/q4.pdf",
+	} {
+		rec := serveOnce(t, h, "", target, nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s without credentials: want 401, got %d %q", target, rec.Code, rec.Body.String())
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("upstream received %d unauthenticated request(s); last path %q", hits, lastPath)
+	}
+
+	// Paths outside the scope stay public, on a segment boundary.
+	for _, target := range []string{"/api/public/users", "/api/administrator", "/api/admins;x/list", "/api/public;admin/users"} {
+		if rec := serveOnce(t, h, "", target, nil); rec.Code != http.StatusOK {
+			t.Errorf("GET %s outside the scope: want 200, got %d", target, rec.Code)
+		}
+	}
+	if rec := serveOnce(t, h, "", "/", nil); rec.Code != http.StatusOK || rec.Body.String() != "home" {
+		t.Errorf("public index: want 200 home, got %d %q", rec.Code, rec.Body.String())
+	}
+
+	// With credentials the request is forwarded unchanged and the edge password is stripped.
+	withAuth := func(r *http.Request) { r.SetBasicAuth("ops", "differential-pw") }
+	rec := serveOnce(t, h, "", "/api/admin;x/users", withAuth)
+	if rec.Code != http.StatusOK || lastPath != "/api/admin;x/users" || lastAuth != "" {
+		t.Fatalf("authorised differential path: code=%d upstream path=%q upstream Authorization=%q", rec.Code, lastPath, lastAuth)
+	}
+	if rec := serveOnce(t, h, "", "/api/admin/users", func(r *http.Request) { r.SetBasicAuth("ops", "wrong") }); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong password: want 401, got %d", rec.Code)
+	}
+}
+
+// A public path must not be rewritten into a protected backend route through a
+// spelling the scope would otherwise miss.
+func TestRewriteIntoDifferentialSpellingStillRequiresAuth(t *testing.T) {
+	var hits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer upstream.Close()
+
+	cred, err := HashBasicAuthPassword("ops", "rewrite-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(Config{
+		RootDir:        t.TempDir(),
+		Quiet:          true,
+		ProxyRules:     []string{"/api/=" + upstream.URL},
+		RewriteSpecs:   []string{"^/go/(.*)$=/api/ADMIN;v=1/$1"},
+		BasicAuthSpecs: []string{"/api/admin/=" + cred},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := serveOnce(t, h, "", "/go/users", nil); rec.Code != http.StatusUnauthorized || hits != 0 {
+		t.Fatalf("rewrite into a respelled protected route: want 401 and 0 upstream hits, got %d and %d", rec.Code, hits)
+	}
+}
