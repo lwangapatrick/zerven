@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func serveOnce(t *testing.T, h http.Handler, host, target string, mutate func(*http.Request)) *httptest.ResponseRecorder {
@@ -372,5 +376,81 @@ func TestAccessLogRejectsNewlineForgeryAndIncludesClientHostAndUser(t *testing.T
 	}
 	if entry.ClientIP != "203.0.113.55" || entry.Host != "app.example.com" || entry.User != "ops" || entry.Status != http.StatusOK {
 		t.Fatalf("unexpected JSON accessLogEntry: %+v", entry)
+	}
+}
+
+func TestBasicAuthFloodFromOneIPDoesNotLockOutLegitimateUser(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "admin/secret.txt", "LEGIT-OK")
+
+	cred, err := HashBasicAuthPassword("ops", "legit-password-2027")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := NewServerRuntime(Config{
+		RootDir:        root,
+		Quiet:          true,
+		BasicAuthSpecs: []string{"/admin/=" + cred},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	// Flood 200 concurrent wrong-password connections from attacker IP 198.51.100.66.
+	var attackerWG sync.WaitGroup
+	var saw429 atomic.Bool
+	floodStarted := make(chan struct{})
+	for i := 0; i < 200; i++ {
+		attackerWG.Add(1)
+		go func(id int) {
+			defer attackerWG.Done()
+			if id == 16 {
+				close(floodStarted)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/admin/secret.txt", nil)
+			req.RemoteAddr = "198.51.100.66:40000"
+			req.SetBasicAuth("ops", fmt.Sprintf("wrong-guess-%d", id))
+			rec := httptest.NewRecorder()
+			rt.Handler.ServeHTTP(rec, req)
+			if rec.Code == http.StatusTooManyRequests && rec.Header().Get("Retry-After") != "" && rec.Header().Get("WWW-Authenticate") == "" {
+				saw429.Store(true)
+			}
+		}(i)
+	}
+
+	<-floodStarted
+	// While the flood is running, a legitimate user from a second IP logs in with the right password.
+	legitStart := time.Now()
+	legitReq := httptest.NewRequest(http.MethodGet, "http://example.com/admin/secret.txt", nil)
+	legitReq.RemoteAddr = "203.0.113.10:50000"
+	legitReq.SetBasicAuth("ops", "legit-password-2027")
+	legitRec := httptest.NewRecorder()
+	rt.Handler.ServeHTTP(legitRec, legitReq)
+	legitElapsed := time.Since(legitStart)
+
+	attackerWG.Wait()
+
+	if legitRec.Code != http.StatusOK || legitRec.Body.String() != "LEGIT-OK" {
+		t.Fatalf("legitimate login failed during flood: code=%d body=%q", legitRec.Code, legitRec.Body.String())
+	}
+	if legitElapsed > 3*time.Second {
+		t.Fatalf("legitimate login took too long under flood: %v", legitElapsed)
+	}
+	if !saw429.Load() {
+		t.Fatal("expected flooding IP to receive 429 Too Many Requests with Retry-After (and no WWW-Authenticate)")
+	}
+
+	// Verify repeated identical wrong credentials hit the negative cache immediately without PBKDF2 work.
+	negReq := httptest.NewRequest(http.MethodGet, "http://example.com/admin/secret.txt", nil)
+	negReq.RemoteAddr = "198.51.100.99:51111"
+	negReq.SetBasicAuth("ops", "repeated-wrong-pass")
+	rt.Handler.ServeHTTP(httptest.NewRecorder(), negReq) // 1st miss -> populates negCache
+
+	negStart := time.Now()
+	negRec2 := httptest.NewRecorder()
+	rt.Handler.ServeHTTP(negRec2, negReq) // 2nd miss -> instant negCache hit
+	if negRec2.Code != http.StatusUnauthorized || time.Since(negStart) > 20*time.Millisecond {
+		t.Fatalf("negative cache miss or slow evaluation: code=%d elapsed=%v", negRec2.Code, time.Since(negStart))
 	}
 }
