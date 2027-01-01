@@ -108,84 +108,96 @@ func (c basicAuthCredential) verify(user, pass string) bool {
 }
 
 type basicAuthScope struct {
-	prefix string
+	prefix RoutePrefix
 	creds  []basicAuthCredential
 }
 
 // BasicAuthGuard enforces constant-time HTTP Basic Authentication across `/` or
-// specific URL path prefixes (e.g. `/admin/=ops:$pbkdf2-sha256$...`), with a
+// canonicalized `RoutePrefix` scopes (e.g. `/admin/=ops:$pbkdf2-sha256$...`), with a
 // bounded concurrency gate on uncached PBKDF2 verifications to bound CPU use
 // under unauthenticated credential-stuffing bursts.
 type BasicAuthGuard struct {
-	scopes    []basicAuthScope
-	queueSem  chan struct{}
-	verifySem chan struct{}
+	scopes          []basicAuthScope
+	hasLegacySHA256 bool
+	queueSem        chan struct{}
+	verifySem       chan struct{}
 
 	mu    sync.RWMutex
 	cache map[[32]byte]int64 // key = sha256(prefix + "\x00" + authHeader) -> expiryUnixNano
+}
+
+// HasLegacySHA256 reports whether any configured credential still uses unsalted `sha256:`.
+func (g *BasicAuthGuard) HasLegacySHA256() bool {
+	return g != nil && g.hasLegacySHA256
 }
 
 // ParseBasicAuthGuard parses `"basic-auth"` rules of the form:
 //   - `user:$pbkdf2-sha256$600000$<saltHex>$<dkHex>` (recommended, via `zerven hash-password`)
 //   - `user:sha256:<64-char-hex>` (legacy unsalted fallback; logs a startup warning)
 //   - `/admin/=user:$pbkdf2-sha256$...` (optional path-prefix scope)
+//
+// Error messages cite rule index, scope, and username only—never echoing raw secret material.
 func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 	if len(specs) == 0 {
 		return nil, nil
 	}
 	byPrefix := make(map[string][]basicAuthCredential)
+	prefixMap := make(map[string]RoutePrefix)
 	var order []string
-	warnedLegacySHA := false
+	hasLegacySHA := false
 
-	for _, raw := range specs {
+	for idx, raw := range specs {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue
 		}
-		prefix := "/"
+		rawPrefix := "/"
 		credPart := s
 		if strings.HasPrefix(s, "/") {
 			eq := strings.IndexByte(s, '=')
 			if eq <= 0 {
-				return nil, fmt.Errorf("basic-auth rule %q starting with '/' must have format '/prefix/=user:<hash>'", raw)
+				return nil, fmt.Errorf("basic-auth rule #%d: path-scoped rule starting with '/' must have format '/prefix/=user:<hash>'", idx+1)
 			}
-			prefix = s[:eq]
+			rawPrefix = s[:eq]
 			credPart = s[eq+1:]
+		}
+		rp, pErr := ParseRoutePrefix(rawPrefix)
+		if pErr != nil {
+			return nil, fmt.Errorf("basic-auth rule #%d: %w", idx+1, pErr)
 		}
 		cred, err := parseOneBasicCredential(credPart)
 		if err != nil {
-			return nil, fmt.Errorf("basic-auth rule %q: %w", raw, err)
+			return nil, fmt.Errorf("basic-auth rule #%d (scope %q): %w", idx+1, rp.Clean(), err)
 		}
-		if !cred.isPBKDF2 && !warnedLegacySHA {
-			warnedLegacySHA = true
-			log.Printf("security warning: basic-auth user %q uses unsalted 'sha256:' digest; migrate to salted PBKDF2 via 'zerven hash-password %s'", cred.user, cred.user)
+		if !cred.isPBKDF2 {
+			if !hasLegacySHA {
+				log.Printf("security warning: basic-auth user %q uses unsalted 'sha256:' digest; migrate to salted PBKDF2 via 'zerven hash-password %s'", cred.user, cred.user)
+			}
+			hasLegacySHA = true
 		}
-		if _, exists := byPrefix[prefix]; !exists {
-			order = append(order, prefix)
+		key := rp.Clean()
+		if _, exists := byPrefix[key]; !exists {
+			order = append(order, key)
+			prefixMap[key] = rp
 		}
-		byPrefix[prefix] = append(byPrefix[prefix], cred)
+		byPrefix[key] = append(byPrefix[key], cred)
 	}
 	if len(order) == 0 {
 		return nil, nil
 	}
 
-	// Match longest (most specific) path prefix first.
 	scopes := make([]basicAuthScope, 0, len(order))
-	for _, p := range order {
-		scopes = append(scopes, basicAuthScope{prefix: p, creds: byPrefix[p]})
+	for _, key := range order {
+		scopes = append(scopes, basicAuthScope{prefix: prefixMap[key], creds: byPrefix[key]})
 	}
-	for i := 0; i < len(scopes); i++ {
-		for j := i + 1; j < len(scopes); j++ {
-			if len(scopes[j].prefix) > len(scopes[i].prefix) {
-				scopes[i], scopes[j] = scopes[j], scopes[i]
-			}
-		}
-	}
+	SortByRoutePrefixDesc(scopes, func(sc basicAuthScope) RoutePrefix { return sc.prefix })
+
 	return &BasicAuthGuard{
-		scopes:    scopes,
-		queueSem:  make(chan struct{}, authVerifyMaxQueue),
-		verifySem: make(chan struct{}, 4),
-		cache:     make(map[[32]byte]int64),
+		scopes:          scopes,
+		hasLegacySHA256: hasLegacySHA,
+		queueSem:        make(chan struct{}, authVerifyMaxQueue),
+		verifySem:       make(chan struct{}, 4),
+		cache:           make(map[[32]byte]int64),
 	}, nil
 }
 
@@ -203,19 +215,19 @@ func parseOneBasicCredential(spec string) (basicAuthCredential, error) {
 	if strings.HasPrefix(rhs, pbkdf2Prefix) {
 		parts := strings.Split(strings.TrimPrefix(rhs, pbkdf2Prefix), "$")
 		if len(parts) != 3 {
-			return basicAuthCredential{}, errors.New("malformed $pbkdf2-sha256$<iter>$<saltHex>$<dkHex> hash")
+			return basicAuthCredential{}, fmt.Errorf("user %q: malformed $pbkdf2-sha256$<iter>$<saltHex>$<dkHex> hash", user)
 		}
 		var iter int
 		if _, err := fmt.Sscanf(parts[0], "%d", &iter); err != nil || iter < minPBKDF2VerifyIter || iter > maxPBKDF2VerifyIter {
-			return basicAuthCredential{}, fmt.Errorf("pbkdf2 iteration count must be between %d and %d", minPBKDF2VerifyIter, maxPBKDF2VerifyIter)
+			return basicAuthCredential{}, fmt.Errorf("user %q: pbkdf2 iteration count must be between %d and %d", user, minPBKDF2VerifyIter, maxPBKDF2VerifyIter)
 		}
 		salt, err := hex.DecodeString(parts[1])
 		if err != nil || len(salt) < 8 {
-			return basicAuthCredential{}, errors.New("pbkdf2 salt must be at least 8 hex-encoded bytes")
+			return basicAuthCredential{}, fmt.Errorf("user %q: pbkdf2 salt must be at least 8 hex-encoded bytes", user)
 		}
 		dk, err := hex.DecodeString(parts[2])
 		if err != nil || len(dk) != 32 {
-			return basicAuthCredential{}, errors.New("pbkdf2 derived key must be 32 hex-encoded bytes (64 hex chars)")
+			return basicAuthCredential{}, fmt.Errorf("user %q: pbkdf2 derived key must be 32 hex-encoded bytes (64 hex chars)", user)
 		}
 		var exp [32]byte
 		copy(exp[:], dk)
@@ -232,7 +244,7 @@ func parseOneBasicCredential(spec string) (basicAuthCredential, error) {
 		hexPart := strings.TrimPrefix(rhs, "sha256:")
 		dk, err := hex.DecodeString(hexPart)
 		if err != nil || len(dk) != 32 {
-			return basicAuthCredential{}, errors.New("sha256 digest must be 64 hex characters")
+			return basicAuthCredential{}, fmt.Errorf("user %q: sha256 digest must be 64 hex characters", user)
 		}
 		var exp [32]byte
 		copy(exp[:], dk)
@@ -243,17 +255,7 @@ func parseOneBasicCredential(spec string) (basicAuthCredential, error) {
 		}, nil
 	}
 
-	return basicAuthCredential{}, errors.New("plaintext passwords are not permitted in config; generate a hash with 'zerven hash-password <user>'")
-}
-
-func scopeMatchesPath(prefix, reqPath string) bool {
-	if prefix == "/" {
-		return true
-	}
-	if strings.HasSuffix(prefix, "/") {
-		return strings.HasPrefix(reqPath, prefix) || reqPath+"/" == prefix
-	}
-	return reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/")
+	return basicAuthCredential{}, fmt.Errorf("user %q: plaintext passwords are not permitted in config; generate a hash with 'zerven hash-password %s'", user, user)
 }
 
 // Authorize returns `true` when `r` is authorized for `r.URL.Path`.
@@ -264,44 +266,59 @@ func (g *BasicAuthGuard) Authorize(r *http.Request) bool {
 	return g.AuthorizePath(r, r.URL.Path)
 }
 
-// AuthorizePath verifies `r`'s Basic Auth header against `checkPath` (used both
-// before URL rewrites and again against the post-rewrite destination path so a
-// public URL or `/healthz` rule can never rewrite into a protected scope unchecked).
+// AuthorizePath canonicalizes `checkPath` (failing closed on malformed paths) and delegates to AuthorizeCanonical.
 func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 	if g == nil {
 		return true
 	}
-	if checkPath == "" {
-		checkPath = "/"
+	cp, err := ParseCanonicalPath(checkPath, "")
+	if err != nil {
+		return false
+	}
+	ok, _ := g.AuthorizeCanonical(r, cp)
+	return ok
+}
+
+// AuthorizeCanonical verifies `r`'s Basic Auth header against canonical path `cp`,
+// returning `(authorized, matchedScope)`. When `matchedScope == true`, `IngressGate`
+// marks `ConsumedBasicAuth = true` so `UpstreamPool` strips the consumed `Authorization`
+// header before forwarding upstream (while leaving `Authorization: Bearer ...` intact on
+// unguarded API routes).
+func (g *BasicAuthGuard) AuthorizeCanonical(r *http.Request, cp CanonicalPath) (authorized bool, matchedScope bool) {
+	if g == nil {
+		return true, false
+	}
+	if r == nil {
+		return false, true
 	}
 	var matched *basicAuthScope
 	for i := range g.scopes {
-		if scopeMatchesPath(g.scopes[i].prefix, checkPath) {
+		if g.scopes[i].prefix.Matches(cp) {
 			matched = &g.scopes[i]
 			break
 		}
 	}
 	if matched == nil {
-		return true
+		return true, false
 	}
 
 	authHdr := r.Header.Get("Authorization")
 	if authHdr == "" {
-		return false
+		return false, true
 	}
 
-	cacheKey := sha256.Sum256([]byte(matched.prefix + "\x00" + authHdr))
+	cacheKey := sha256.Sum256([]byte(matched.prefix.Clean() + "\x00" + authHdr))
 	nowNano := time.Now().UnixNano()
 	g.mu.RLock()
 	expNano, hit := g.cache[cacheKey]
 	g.mu.RUnlock()
 	if hit && nowNano < expNano {
-		return true
+		return true, true
 	}
 
 	user, pass, ok := r.BasicAuth()
 	if !ok {
-		return false
+		return false, true
 	}
 
 	// Hard cap on queued uncached verifications so credential-stuffing floods fail closed immediately without unbounded goroutine buildup.
@@ -309,7 +326,7 @@ func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 	case g.queueSem <- struct{}{}:
 		defer func() { <-g.queueSem }()
 	default:
-		return false
+		return false, true
 	}
 
 	// Gate concurrent uncached PBKDF2 evaluations and re-check cache once acquired so parallel browser asset loads share the first verification.
@@ -319,9 +336,9 @@ func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 	case g.verifySem <- struct{}{}:
 		defer func() { <-g.verifySem }()
 	case <-waitTimer.C:
-		return false
+		return false, true
 	case <-r.Context().Done():
-		return false
+		return false, true
 	}
 
 	nowNano = time.Now().UnixNano()
@@ -329,17 +346,17 @@ func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 	expNano, hit = g.cache[cacheKey]
 	g.mu.RUnlock()
 	if hit && nowNano < expNano {
-		return true
+		return true, true
 	}
 
-	authorized := false
+	valid := false
 	for _, cred := range matched.creds {
 		if cred.verify(user, pass) {
-			authorized = true
+			valid = true
 		}
 	}
-	if !authorized {
-		return false
+	if !valid {
+		return false, true
 	}
 
 	g.mu.Lock()
@@ -348,7 +365,7 @@ func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 	}
 	g.cache[cacheKey] = nowNano + int64(authCacheTTL)
 	g.mu.Unlock()
-	return true
+	return true, true
 }
 
 func writeBasicAuthChallenge(w http.ResponseWriter, r *http.Request, enableCORS bool) {

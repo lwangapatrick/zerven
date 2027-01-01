@@ -2,7 +2,7 @@
 
 [![CI & Container Security Scan](https://github.com/lwangapatrick/zerven/actions/workflows/ci.yml/badge.svg)](https://github.com/lwangapatrick/zerven/actions/workflows/ci.yml)
 [![golangci-lint](https://github.com/lwangapatrick/zerven/actions/workflows/golangci-lint.yml/badge.svg)](https://github.com/lwangapatrick/zerven/actions/workflows/golangci-lint.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/lwangapatrick/zerven.svg)](https://pkg.go.dev/github.com/lwangapatrick/zerven)
+[![Go Reference](https://pkg.go.dev/badge/github.com/lwangapatrick/zerven/v2.svg)](https://pkg.go.dev/github.com/lwangapatrick/zerven/v2)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Third-Party Dependencies: 0](https://img.shields.io/badge/dependencies-0%20(100%25%20Go%20stdlib)-brightgreen.svg)](go.mod)
 [![Container Runtime: FROM scratch](https://img.shields.io/badge/container-FROM%20scratch%20(0%20OS)-0db7ed.svg)](Dockerfile)
@@ -70,7 +70,7 @@ curl -fsSL "https://github.com/lwangapatrick/zerven/releases/download/v${VER}/ze
 sudo mv zerven /usr/local/bin/zerven
 
 # Option D: Go toolchain or Nix Flake (zero vendorHash!)
-go install github.com/lwangapatrick/zerven@latest
+go install github.com/lwangapatrick/zerven/v2@latest
 nix run github:lwangapatrick/zerven -- -version
 
 # Option E: From source (runs go vet + race-detector unit tests -> ~/.local/bin/zerven)
@@ -115,7 +115,7 @@ zerven ./dist -spa -watch -https -port 3000 -proxy 'strip:/api/=https://api.stag
 
 # 8. Linux VM migration & operations: audit nginx.conf -> zerven.json, validate & install systemd unit
 zerven from-nginx /etc/nginx/sites-enabled/*.conf -out /etc/zerven/zerven.json
-sudo zerven validate -config /etc/zerven/zerven.json
+sudo zerven validate -strict -config /etc/zerven/zerven.json
 sudo zerven service -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd/system/zerven.service
 
 # 9. Salted 600k-iteration PBKDF2-SHA256 HTTP Basic Auth for staging sites or /admin/ routes
@@ -138,8 +138,9 @@ Keep repeated routes in a file outside the served directory, for example `zerven
 ```
 
 Run `zerven -config zerven.json` or override settings with
-`zerven ./preview -config zerven.json -spa=false`. Relative paths still use the
-working directory. An explicit flag wins regardless of argument order. Passing
+`zerven ./preview -config zerven.json -spa=false`. Relative paths inside `zerven.json`
+resolve relative to the directory containing `zerven.json`, while explicit CLI flags
+use the current working directory. An explicit flag wins regardless of argument order. Passing
 `-rewrite` or `-proxy` replaces that entire list with the rules from the command line.
 
 Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
@@ -174,8 +175,8 @@ Startup messages keep their usual text format.
 `-proxy /prefix/=http://host1:port[,http://host2:port]` turns `zerven` into a single-binary static frontend + backend API gateway with zero external config files:
 
 - **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
-- **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) and clears static-server socket write deadlines on proxied streams so long-lived streams do not hit the 60s static-file write timeout.
-- **Trusted-Proxy-Gated `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP` & Upstream `Host`/SNI Alignment:** Aligns the outbound `Host` header with the upstream target host while preserving the client host in `X-Forwarded-Host`, setting `X-Real-IP` to the peer address, stripping untrusted client-supplied forwarding headers (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`, `X-Original-URL`), and deriving `X-Forwarded-Proto` (`http` / `https`) from the live connection. Pass `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` to accept upstream proxy headers only from listed L7 CIDR hops, and `-max-body-bytes` to cap proxied request bodies.
+- **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) with a `60s` sliding per-chunk write deadline so idle SSE streams stay open indefinitely while stalled zero-window sockets fail cleanly.
+- **Canonical Front-Door Security & Trusted-Proxy-Gated Headers:** Canonicalizes every request path once at ingress (rejecting `%2F`, `\`, NUL, control bytes, and single/multi-encoded `..` with `400`, and collapsing `//` and `/./` before Basic Auth, rate limiting, rewrites, or proxying), enforces segment-boundary prefix matching across `-basic-auth`, `-proxy`, and `-immutable`, strips Basic Auth `Authorization` headers consumed at the `zerven` edge before forwarding upstream, aligns the outbound `Host` header with the upstream target while preserving the client host in `X-Forwarded-Host`, strips URL-override headers (`X-Original-URL`, `X-Rewrite-URL`, `Forwarded`, `CF-Connecting-IP`) unconditionally, and enforces a **10 MiB default request-body limit** on proxied requests (pass `-max-body-bytes 0` for unlimited streaming, and `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` to trust forwarding headers only from explicit L7 CIDRs).
 - **Optional Path-Prefix Stripping (`-proxy-strip` or `strip:`):** Pass `-proxy-strip` globally (or prefix an individual rule with `strip:/api/=https://api.example.com`) to rewrite `/api/users?page=2` → `/users?page=2` upstream (Nginx trailing-slash `proxy_pass` behavior).
 - **Active Health Checks & Safe Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover strictly on bodyless idempotent requests before any response byte is written, and background `-lb-health-path /healthz` probes.
 
@@ -218,7 +219,7 @@ ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8
 
 `zerven`'s primary case is **operational footprint & supply-chain reduction** (`FROM scratch`, `0` OS packages, `0` third-party Go modules). The table below reports **one single-machine reproducible reference run** on Apple M3 Pro / Docker Desktop 29.3.1 generated via [`./benchmarks/shootout.sh --compare-docker`](benchmarks/shootout.sh) (full methodology, caveats, and reproduction commands in **[benchmarks/REFERENCE_RESULTS.md](benchmarks/REFERENCE_RESULTS.md)**):
 
-| Single-Run Reference Comparison (Apple M3 Pro, macOS Docker Desktop 29.3.1, identical SPA assets) | `zerven` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
+| Single-Run Reference Comparison (`zerven v1.7.0`, 31 Dec 2026, Apple M3 Pro, macOS Docker Desktop 29.3.1, identical SPA assets) | `zerven v1.7.0` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
 | :--- | :--- | :--- | :--- |
 | **Container image size (including built SPA)** | **`8.55 MB`** | `65.82 MB` (`7.7×`) | `60.23 MB` (`7.0×`) |
 | **OS packages / shell / third-party dependencies** | **`0` OS pkgs · `0` `go.mod` deps** | Alpine + `/bin/sh` + C libs | Alpine + `/bin/sh` + Go deps |

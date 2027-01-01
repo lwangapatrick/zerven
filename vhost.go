@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -56,6 +55,13 @@ func normalizeSitePattern(pattern string) (string, error) {
 }
 
 func buildVHostRuntime(cfg Config) (*ServerRuntime, error) {
+	if cfg.LogFormat != "" && cfg.LogFormat != "text" && cfg.LogFormat != "json" {
+		return nil, fmt.Errorf("invalid log format %q (want text or json)", cfg.LogFormat)
+	}
+	if err := checkConflictingTLSFlags(cfg); err != nil {
+		return nil, err
+	}
+
 	exact := make(map[string]*ServerRuntime, len(cfg.Sites))
 	wildcards := make(map[string]*ServerRuntime) // keyed by ".example.com"
 	var children []*ServerRuntime
@@ -67,6 +73,14 @@ func buildVHostRuntime(cfg Config) (*ServerRuntime, error) {
 	}
 
 	for rawHost, siteCfg := range cfg.Sites {
+		if siteCfg.HTTPS {
+			cleanup()
+			return nil, fmt.Errorf("site %q: 'https' is a listener-level setting and cannot be configured per site", rawHost)
+		}
+		if siteCfg.Watch {
+			cleanup()
+			return nil, fmt.Errorf("site %q: 'watch' is a listener-level setting and cannot be configured per site", rawHost)
+		}
 		pattern, err := normalizeSitePattern(rawHost)
 		if err != nil {
 			cleanup()
@@ -108,6 +122,28 @@ func buildVHostRuntime(cfg Config) (*ServerRuntime, error) {
 		children = append(children, rt)
 	}
 
+	// Wrap unmatched outer responses (/healthz fallback & 421 Misdirected Request) in the
+	// top-level access logger so unconfigured-Host probes are visible in operational logs.
+	unmatchedHandler := wrapAccessLogger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cp, err := ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
+		if err != nil {
+			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+			w.Header().Set("Cache-Control", "no-store")
+			setNote(w, "400-bad-path")
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		// Keep container / systemd `/healthz` probes green even when only named vhosts exist.
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && cp.Clean() == "/healthz" {
+			writeHealthzOK(w, r, cfg.EnableCORS)
+			return
+		}
+		setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+		w.Header().Set("Cache-Control", "no-store")
+		setNote(w, "421-unconfigured-host")
+		http.Error(w, "421 misdirected request (unconfigured host)", http.StatusMisdirectedRequest)
+	}), cfg.Quiet, cfg.LogFormat)
+
 	router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := normalizeHostHeader(r.Host)
 		if rt, ok := exact[host]; ok {
@@ -124,20 +160,7 @@ func buildVHostRuntime(cfg Config) (*ServerRuntime, error) {
 			fallback.Handler.ServeHTTP(w, r)
 			return
 		}
-		// Keep container / systemd `/healthz` probes green even when only named vhosts exist.
-		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/healthz" {
-			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, "ok\n")
-			}
-			return
-		}
-		setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "421 misdirected request (unconfigured host)", http.StatusMisdirectedRequest)
+		unmatchedHandler.ServeHTTP(w, r)
 	})
 
 	return &ServerRuntime{

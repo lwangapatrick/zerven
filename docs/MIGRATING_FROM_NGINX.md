@@ -9,7 +9,7 @@
 ```bash
 # Audit & generate zerven.json (-strict exits with code 2 and writes no file if any MANUAL REVIEW items exist)
 zerven from-nginx -strict -out /etc/zerven/zerven.json /etc/nginx/nginx.conf
-sudo zerven validate -config /etc/zerven/zerven.json
+sudo zerven validate -strict -config /etc/zerven/zerven.json
 ```
 
 > **What `0 manual-review items` means:** It means no unhandled directives were encountered under the auditor's rules. Always inspect **`CONVERTED WITH DIFFERENCE`** notes (such as single-port listener selection, omitted port-80→HTTPS redirect stubs, `stderr` log destination, Go stdlib TLS 1.2/1.3 cipher defaults, and outbound upstream `Host` alignment) before cutting over live traffic.
@@ -132,7 +132,7 @@ sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/zerven.sh
 
 | Common NGINX Operation | `zerven` Equivalent |
 | :--- | :--- |
-| `nginx -t` | `zerven validate -config /etc/zerven/zerven.json` |
+| `nginx -t` | `zerven validate -strict -config /etc/zerven/zerven.json` |
 | `systemctl reload nginx` (`SIGHUP`) | `systemctl reload zerven` (`kill -HUP <pid>`) |
 | `try_files $uri /index.html;` | `"spa": true` (or `-spa`) |
 | `proxy_pass http://127.0.0.1:8000/;` *(strip prefix)* | `"proxy": ["strip:/api/=http://127.0.0.1:8000"]` |

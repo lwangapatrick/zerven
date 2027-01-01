@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -20,8 +19,12 @@ type ipBucket struct {
 }
 
 // ParseTrustedProxyNets parses a list of CIDR ranges or individual IP addresses
-// (such as `127.0.0.1`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`) that are permitted
-// to supply `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`, and `X-Forwarded-Host`.
+// (such as `127.0.0.1`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`) permitted to supply
+// `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`, and `X-Forwarded-Host`.
+//
+// Fail-closed validation rejects non-zero host bits (e.g. `10.0.0.5/8`, preventing
+// accidental `/8` widening when `/32` was intended) and `/0` catch-all CIDRs
+// (`0.0.0.0/0`, `::/0`) so trusted proxy scopes are always explicit.
 func ParseTrustedProxyNets(specs []string) ([]*net.IPNet, error) {
 	var nets []*net.IPNet
 	for _, raw := range specs {
@@ -35,12 +38,12 @@ func ParseTrustedProxyNets(specs []string) ([]*net.IPNet, error) {
 				if err != nil {
 					return nil, fmt.Errorf("invalid trusted-proxies CIDR %q: %w", s, err)
 				}
-				if origIP != nil && !origIP.Equal(ipNet.IP) {
-					log.Printf("security notice: trusted-proxies CIDR %q has non-zero host bits; masked to network %q", s, ipNet.String())
-				}
 				ones, _ := ipNet.Mask.Size()
 				if ones == 0 {
-					log.Printf("security warning: trusted-proxies includes %q (matches all peers); X-Forwarded-* headers can be spoofed if zerven is directly internet-reachable", ipNet.String())
+					return nil, fmt.Errorf("invalid trusted-proxies CIDR %q: /0 wildcard trusts every internet peer; list explicit proxy CIDRs instead", s)
+				}
+				if origIP != nil && !origIP.Equal(ipNet.IP) {
+					return nil, fmt.Errorf("invalid trusted-proxies CIDR %q: non-zero host bits (did you mean %q or %s/32?)", s, ipNet.String(), origIP.String())
 				}
 				nets = append(nets, ipNet)
 				continue
@@ -151,48 +154,21 @@ func (rl *RateLimiter) cleanupLoop() {
 	}
 }
 
-func (rl *RateLimiter) clientIP(r *http.Request) string {
-	if isTrustedProxyPeer(r.RemoteAddr, rl.trustProxy, rl.trustedNets) {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			// Walk rightmost-untrusted when CIDRs are configured so client-prepended spoofed XFF hops are ignored.
-			parts := strings.Split(xff, ",")
-			if len(rl.trustedNets) > 0 {
-				for i := len(parts) - 1; i >= 0; i-- {
-					hop := strings.TrimSpace(parts[i])
-					if hop == "" {
-						continue
-					}
-					if !isTrustedProxyPeer(hop, false, rl.trustedNets) {
-						if ip := net.ParseIP(hop); ip != nil {
-							return ip.String()
-						}
-					}
-				}
-			}
-			first := strings.TrimSpace(parts[0])
-			if ip := net.ParseIP(first); ip != nil {
-				return ip.String()
-			}
-		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if ip := net.ParseIP(xri); ip != nil {
-				return ip.String()
-			}
-		}
-	}
-	peer := peerHostFromRemoteAddr(r.RemoteAddr)
-	if ip := net.ParseIP(peer); ip != nil {
-		return ip.String()
-	}
-	return peer
-}
-
-// Allow consumes 1 token for the caller IP, returning (allowed, remainingTokens, retryAfterSeconds).
+// Allow resolves ClientIdentity from `r` and delegates to AllowIP.
 func (rl *RateLimiter) Allow(r *http.Request) (bool, int, int) {
 	if rl == nil {
 		return true, 0, 0
 	}
-	ip := rl.clientIP(r)
+	id := ResolveClientIdentity(r, rl.trustProxy, rl.trustedNets)
+	return rl.AllowIP(id.ClientIP)
+}
+
+// AllowIP consumes 1 token for the canonical caller IP resolved by IngressGate,
+// returning (allowed, remainingTokens, retryAfterSeconds).
+func (rl *RateLimiter) AllowIP(ip string) (bool, int, int) {
+	if rl == nil {
+		return true, 0, 0
+	}
 	now := time.Now()
 
 	rl.mu.Lock()

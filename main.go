@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	version           = "1.9.0"
+	version           = "2.0.0"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -101,36 +101,37 @@ func (m *multiFlag) Set(v string) error {
 }
 
 type Config struct {
-	RootDir           string
-	SPAMode           bool
-	DirListing        bool
-	EnableCompression bool
-	EnableCORS        bool
-	Quiet             bool
-	LogFormat         string
-	ImmutablePrefixes []string
-	ProxyRules        []string
-	ProxyStrip        bool
-	LBStrategy        string
-	LBHealthPath      string
-	LBHealthInterval  time.Duration
-	RewriteSpecs      []string
-	RatePerSec        float64
-	RateBurst         int
-	TrustProxy        bool
-	TrustedProxies    []string
-	MaxBodyBytes      int64
-	EnvPrefix         string
-	EnvGlobal         string
-	Environ           []string
-	DebugHeaders      bool              // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
-	Watch             bool              // Opt-in live browser auto-reload via SSE (/__zerven_reload)
-	WatchInterval     time.Duration     // Optional poll interval override for tests (defaults to 350ms)
-	HTTPS             bool              // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
-	TLSCert           string            // Optional TLS certificate PEM path (hot-reloaded on mtime change)
-	TLSKey            string            // Optional TLS private key PEM path (hot-reloaded on mtime change)
-	BasicAuthSpecs    []string          // Optional constant-time HTTP Basic Auth rules (`[/prefix/=]user:<hash>`)
-	Sites             map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
+	RootDir               string
+	SPAMode               bool
+	DirListing            bool
+	EnableCompression     bool
+	EnableCORS            bool
+	Quiet                 bool
+	LogFormat             string
+	ImmutablePrefixes     []string
+	ProxyRules            []string
+	ProxyStrip            bool
+	LBStrategy            string
+	LBHealthPath          string
+	LBHealthInterval      time.Duration
+	RewriteSpecs          []string
+	RatePerSec            float64
+	RateBurst             int
+	TrustProxy            bool
+	TrustedProxies        []string
+	MaxBodyBytes          int64
+	MaxBodyBytesUnlimited bool // True only when -max-body-bytes 0 or "max-body-bytes": 0 is explicitly set
+	EnvPrefix             string
+	EnvGlobal             string
+	Environ               []string
+	DebugHeaders          bool              // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
+	Watch                 bool              // Opt-in live browser auto-reload via SSE (/__zerven_reload)
+	WatchInterval         time.Duration     // Optional poll interval override for tests (defaults to 350ms)
+	HTTPS                 bool              // Opt-in ephemeral in-memory ECDSA P-256 self-signed HTTPS
+	TLSCert               string            // Optional TLS certificate PEM path (hot-reloaded on mtime change)
+	TLSKey                string            // Optional TLS private key PEM path (hot-reloaded on mtime change)
+	BasicAuthSpecs        []string          // Optional constant-time HTTP Basic Auth rules (`[/prefix/=]user:<hash>`)
+	Sites                 map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
 }
 
 type ServerRuntime struct {
@@ -279,6 +280,49 @@ func setNote(w http.ResponseWriter, note string) {
 	}
 }
 
+func wrapAccessLogger(inner http.Handler, quiet bool, logFormat string) http.Handler {
+	if quiet {
+		return inner
+	}
+	var jsonLog *log.Logger
+	if logFormat == "json" {
+		// Serialize writes without adding the default logger's text prefix.
+		jsonLog = log.New(log.Writer(), "", 0)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		requestPath := r.URL.Path // snapshot original wire path before rewrites; excludes RawQuery
+		rec := &statusRecorder{ResponseWriter: w}
+		inner.ServeHTTP(rec, r)
+		if rec.status == 0 {
+			rec.status = http.StatusOK
+		}
+		if jsonLog != nil {
+			line, err := json.Marshal(accessLogEntry{
+				Timestamp:  start.UTC(),
+				Method:     r.Method,
+				Path:       requestPath,
+				Status:     rec.status,
+				Bytes:      rec.bytes,
+				DurationUS: time.Since(start).Microseconds(),
+				Note:       rec.note,
+			})
+			if err != nil {
+				log.Printf("encoding access log: %v", err)
+				return
+			}
+			jsonLog.Printf("%s", line)
+			return
+		}
+		note := ""
+		if rec.note != "" {
+			note = " [" + rec.note + "]"
+		}
+		// Omit raw query strings in both text and JSON access logs so query tokens/codes never leak to stderr.
+		log.Printf("%s %d %s (%d B)%s %s", r.Method, rec.status, requestPath, rec.bytes, note, time.Since(start).Round(time.Microsecond))
+	})
+}
+
 func mimeForPath(filePath string) string {
 	ext := strings.ToLower(filepath.Ext(filePath))
 	if ct, ok := builtinMIMETypes[ext]; ok {
@@ -291,57 +335,17 @@ func isCompressibleExt(filePath string) bool {
 	return compressibleExts[strings.ToLower(filepath.Ext(filePath))]
 }
 
-// isNonHTMLStaticAssetPath reports whether cleanPath ends in a known static asset
+// isNonHTMLStaticAssetPath reports whether cp ends in a known static asset
 // extension (such as .ico, .js, .css, .map, .png, .svg, .woff2, .wasm, .json, .txt)
 // so `-spa` mode returns a strict 404 for missing root assets like `/favicon.ico`
 // or `/sw.js` while still allowing dot-containing client routes like `/users/john.doe`.
-func isNonHTMLStaticAssetPath(cleanPath string) bool {
-	ext := strings.ToLower(path.Ext(cleanPath))
+func isNonHTMLStaticAssetPath(cp CanonicalPath) bool {
+	ext := strings.ToLower(path.Ext(cp.Clean()))
 	if ext == "" || ext == ".html" || ext == ".htm" {
 		return false
 	}
 	_, known := builtinMIMETypes[ext]
 	return known
-}
-
-func hasDotDotSegment(p string) bool {
-	for len(p) > 0 {
-		var seg string
-		if idx := strings.IndexByte(p, '/'); idx >= 0 {
-			seg = p[:idx]
-			p = p[idx+1:]
-		} else {
-			seg = p
-			p = ""
-		}
-		if seg == ".." ||
-			strings.EqualFold(seg, "%2e%2e") ||
-			strings.EqualFold(seg, ".%2e") ||
-			strings.EqualFold(seg, "%2e.") {
-			return true
-		}
-	}
-	return false
-}
-
-// isMalformedOrTraversalPath rejects null bytes, backslashes, and literal or
-// URL-encoded/double-encoded `..` path-traversal segments at the front door with
-// HTTP 400 Bad Request (preventing SPA 200-OK false positives on OWASP ZAP,
-// Nuclei, and Burp Suite scans while allowing legitimate `v1..v2` routes).
-func isMalformedOrTraversalPath(rawPath, rawEscaped string) bool {
-	if strings.ContainsRune(rawPath, '\x00') || strings.ContainsRune(rawPath, '\\') {
-		return true
-	}
-	if hasDotDotSegment(rawPath) {
-		return true
-	}
-	if strings.IndexByte(rawPath, '%') >= 0 && strings.Contains(strings.ToLower(rawPath), "%2e%2e") {
-		return true
-	}
-	if rawEscaped != "" && (hasDotDotSegment(rawEscaped) || strings.Contains(strings.ToLower(rawEscaped), "%5c") || strings.Contains(rawEscaped, "%00")) {
-		return true
-	}
-	return false
 }
 
 func setSecurityHeaders(h http.Header, r *http.Request, enableCORS bool) {
@@ -375,7 +379,8 @@ func etagMatches(ifNoneMatch, etag string) bool {
 	return false
 }
 
-func resolveWithinRoot(rootAbs, rootReal, relClean string) (string, fs.FileInfo, bool) {
+func resolveWithinRoot(rootAbs, rootReal string, cp CanonicalPath) (string, fs.FileInfo, bool) {
+	relClean := cp.Clean()
 	if isSidecarPath(relClean) {
 		return "", nil, false
 	}
@@ -400,8 +405,8 @@ func resolveWithinRoot(rootAbs, rootReal, relClean string) (string, fs.FileInfo,
 	return candReal, fi, true
 }
 
-func isRegularFileWithinRoot(rootAbs, rootReal, relClean string) (string, fs.FileInfo, bool) {
-	p, fi, ok := resolveWithinRoot(rootAbs, rootReal, relClean)
+func isRegularFileWithinRoot(rootAbs, rootReal string, cp CanonicalPath) (string, fs.FileInfo, bool) {
+	p, fi, ok := resolveWithinRoot(rootAbs, rootReal, cp)
 	if !ok || !fi.Mode().IsRegular() {
 		return "", nil, false
 	}
@@ -419,9 +424,9 @@ func resolveListenAddr(addrFlag string, portFlag int) string {
 	return net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(portFlag))
 }
 
-func hasImmutablePrefix(cleanPath string, prefixes []string) bool {
-	for _, p := range prefixes {
-		if p != "" && strings.HasPrefix(cleanPath, p) {
+func matchesAnyRoutePrefix(cp CanonicalPath, prefixes []RoutePrefix) bool {
+	for _, rp := range prefixes {
+		if rp.Matches(cp) {
 			return true
 		}
 	}
@@ -436,7 +441,8 @@ func writeNotFound(w http.ResponseWriter, r *http.Request, enableCORS bool) {
 	_, _ = io.WriteString(w, "404 page not found\n")
 }
 
-func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal, cleanPath string, enableCORS bool) {
+func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal string, cp CanonicalPath, enableCORS bool) {
+	cleanPath := cp.Clean()
 	entries, err := os.ReadDir(dirReal)
 	if err != nil {
 		writeNotFound(w, r, enableCORS)
@@ -585,7 +591,13 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 	return buildSingleSiteRuntime(cfg, false)
 }
 
+var rootIndexCanonicalPath = CanonicalPath{clean: "/index.html"}
+var apiRoutePrefix = RoutePrefix{clean: "/api"}
+
 func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, error) {
+	if err := checkConflictingTLSFlags(cfg); err != nil {
+		return nil, err
+	}
 	if cfg.LogFormat != "" && cfg.LogFormat != "text" && cfg.LogFormat != "json" {
 		return nil, fmt.Errorf("invalid log format %q (want text or json)", cfg.LogFormat)
 	}
@@ -619,6 +631,19 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		log.Printf("security warning: -trust-proxy trusts X-Forwarded-* headers from all peers; prefer -trusted-proxies <CIDR,...> whenever zerven is directly reachable")
 	}
 
+	var immutablePrefixes []RoutePrefix
+	for _, rawImm := range cfg.ImmutablePrefixes {
+		if strings.TrimSpace(rawImm) == "" {
+			continue
+		}
+		rp, pErr := ParseRoutePrefix(rawImm)
+		if pErr != nil {
+			return nil, fmt.Errorf("immutable prefix %q: %w", rawImm, pErr)
+		}
+		immutablePrefixes = append(immutablePrefixes, rp)
+	}
+	SortByRoutePrefixDesc(immutablePrefixes, func(rp RoutePrefix) RoutePrefix { return rp })
+
 	rewrites, err := ParseRewriteRules(cfg.RewriteSpecs)
 	if err != nil {
 		return nil, err
@@ -627,6 +652,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy, cfg.ProxyStrip, func(up *UpstreamPool) {
 		up.TrustedNets = trustedNets
 		up.MaxBodyBytes = cfg.MaxBodyBytes
+		up.MaxBodyBytesUnlimited = cfg.MaxBodyBytesUnlimited
 	})
 	if err != nil {
 		return nil, err
@@ -646,6 +672,13 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	var envIndexAsset *InMemoryAsset
 	var inlineEnvScriptTag string
 	if strings.TrimSpace(cfg.EnvPrefix) != "" {
+		if _, pErr := ValidateEnvPrefixes(cfg.EnvPrefix); pErr != nil {
+			limiter.Close()
+			for _, p := range pools {
+				p.Close()
+			}
+			return nil, pErr
+		}
 		envSource := cfg.Environ
 		if envSource == nil {
 			envSource = os.Environ()
@@ -653,7 +686,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		pubEnv := CollectPublicEnv(cfg.EnvPrefix, envSource)
 		idxPath := ""
 		if hasStaticRoot {
-			if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
+			if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, rootIndexCanonicalPath); ok {
 				idxPath = fp
 			}
 		}
@@ -698,78 +731,28 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		}
 	}
 
+	gate := &IngressGate{
+		EnableCORS:  cfg.EnableCORS,
+		TrustProxy:  cfg.TrustProxy,
+		TrustedNets: trustedNets,
+		Limiter:     limiter,
+		AuthGuard:   authGuard,
+		Rewrites:    rewrites,
+	}
+
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rawPath := r.URL.Path
-		if isMalformedOrTraversalPath(rawPath, r.URL.RawPath) {
-			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
-			w.Header().Set("Cache-Control", "no-store")
-			setNote(w, "400-bad-path")
-			http.Error(w, "bad request", http.StatusBadRequest)
+		ing, handled := gate.Admit(w, r)
+		if handled {
 			return
 		}
 
-		// 0. Handle /healthz probes immediately BEFORE rewrites or proxies so /healthz
-		// can never be rewritten into an auth-protected or proxied route.
-		if path.Clean("/"+rawPath) == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			setNote(w, "healthz")
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, "ok\n")
-			}
-			return
-		}
+		cp := ing.Path
+		cleanPath := cp.Clean()
 
-		// 1. Per-IP token-bucket rate limiter
-		if limiter != nil {
-			allowed, remaining, retryAfter := limiter.Allow(r)
-			limiter.WriteRateHeaders(w.Header(), remaining)
-			if !allowed {
-				setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
-				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-				w.Header().Set("Cache-Control", "no-store")
-				setNote(w, "429-ratelimit")
-				http.Error(w, "429 too many requests", http.StatusTooManyRequests)
-				return
-			}
-		}
-
-		// 1b. Pre-rewrite HTTP Basic Auth check (protects external path prefixes before redirects/rewrites)
-		if authGuard != nil && !authGuard.AuthorizePath(r, rawPath) {
-			writeBasicAuthChallenge(w, r, cfg.EnableCORS)
-			return
-		}
-
-		// 2. RE2 regex URL rewrites & HTTP redirects
-		if len(rewrites) > 0 {
-			if target, code, matched := EvaluateRewrites(rawPath, rewrites); matched {
-				if code != 0 {
-					if r.URL.RawQuery != "" && !strings.Contains(target, "?") {
-						target += "?" + r.URL.RawQuery
-					}
-					setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
-					setNote(w, fmt.Sprintf("redirect:%d->%s", code, target))
-					http.Redirect(w, r, target, code)
-					return
-				}
-				setNote(w, "rewrite:"+target)
-				rawPath = target
-				r.URL.Path = target
-				// Re-verify Basic Auth against the final rewritten destination path so a public
-				// URL can never rewrite into a protected prefix (e.g. ^/open$=/admin/secret) unchecked!
-				if authGuard != nil && !authGuard.AuthorizePath(r, path.Clean("/"+rawPath)) {
-					writeBasicAuthChallenge(w, r, cfg.EnableCORS)
-					return
-				}
-			}
-		}
-
-		// 3. Multi-backend load-balanced reverse proxy pools
+		// Multi-backend load-balanced reverse proxy pools (sorted longest-prefix-first, segment-matched)
 		for _, pool := range pools {
-			if pool.Matches(rawPath) {
-				pool.ServeHTTP(w, r)
+			if pool.MatchesCanonical(cp) {
+				pool.ServeIngress(w, ing)
 				return
 			}
 		}
@@ -787,17 +770,9 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			return
 		}
 
-		cleanPath := path.Clean("/" + rawPath)
-
+		// Supports aliases rewriting onto /healthz (e.g. ^/ready$=/healthz).
 		if cleanPath == "/healthz" {
-			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			setNote(w, "healthz")
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, "ok\n")
-			}
+			writeHealthzOK(w, r, cfg.EnableCORS)
 			return
 		}
 
@@ -816,13 +791,13 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			return
 		}
 
-		if (cfg.SPAMode && (cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/"))) || !hasStaticRoot {
+		if (cfg.SPAMode && apiRoutePrefix.Matches(cp)) || !hasStaticRoot {
 			writeNotFound(w, r, cfg.EnableCORS)
 			return
 		}
 
-		if hasImmutablePrefix(cleanPath, cfg.ImmutablePrefixes) {
-			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, cleanPath); ok {
+		if matchesAnyRoutePrefix(cp, immutablePrefixes) {
+			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, cp); ok {
 				serveStaticFile(w, r, fp, fi, "public, max-age=31536000, immutable", cfg)
 				return
 			}
@@ -830,7 +805,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			return
 		}
 
-		if resolvedPath, fi, ok := resolveWithinRoot(rootAbs, rootReal, cleanPath); ok {
+		if resolvedPath, fi, ok := resolveWithinRoot(rootAbs, rootReal, cp); ok {
 			if fi.Mode().IsRegular() {
 				lower := strings.ToLower(cleanPath)
 				if cfg.Watch && (strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")) {
@@ -848,8 +823,9 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 				return
 			}
 			if fi.IsDir() {
-				if rawPath != "/" && !strings.HasSuffix(rawPath, "/") {
+				if cleanPath != "/" && !cp.HasTrailingSlash() {
 					target := cleanPath + "/"
+					setNote(w, fmt.Sprintf("redirect:%d->%s", http.StatusMovedPermanently, target))
 					if r.URL.RawQuery != "" {
 						target += "?" + r.URL.RawQuery
 					}
@@ -858,8 +834,8 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 					w.WriteHeader(http.StatusMovedPermanently)
 					return
 				}
-				indexRel := path.Join(cleanPath, "index.html")
-				if fp, idxFi, hasIdx := isRegularFileWithinRoot(rootAbs, rootReal, indexRel); hasIdx {
+				indexCP := CanonicalPath{clean: path.Join(cleanPath, "index.html")}
+				if fp, idxFi, hasIdx := isRegularFileWithinRoot(rootAbs, rootReal, indexCP); hasIdx {
 					if cfg.Watch {
 						serveWatchHTML(w, r, fp)
 						return
@@ -868,15 +844,15 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 					return
 				}
 				if cfg.DirListing {
-					renderDirectoryListing(w, r, resolvedPath, cleanPath, cfg.EnableCORS)
+					renderDirectoryListing(w, r, resolvedPath, cp, cfg.EnableCORS)
 					return
 				}
 			}
 		}
 
-		if cfg.SPAMode && !isNonHTMLStaticAssetPath(cleanPath) {
+		if cfg.SPAMode && !isNonHTMLStaticAssetPath(cp) {
 			if cfg.Watch {
-				if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
+				if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, rootIndexCanonicalPath); ok {
 					setNote(w, "spa-fallback")
 					serveWatchHTML(w, r, fp)
 					return
@@ -887,7 +863,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 				envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
 				return
 			}
-			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
+			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, rootIndexCanonicalPath); ok {
 				setNote(w, "spa-fallback")
 				serveStaticFile(w, r, fp, fi, "no-cache", cfg)
 				return
@@ -897,46 +873,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		writeNotFound(w, r, cfg.EnableCORS)
 	})
 
-	var handler http.Handler = core
-	if !cfg.Quiet {
-		var jsonLog *log.Logger
-		if cfg.LogFormat == "json" {
-			// Serialize writes without adding the default logger's text prefix.
-			jsonLog = log.New(log.Writer(), "", 0)
-		}
-		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			start := time.Now()
-			requestPath := r.URL.Path // internal rewrites can change r.URL.Path
-			rec := &statusRecorder{ResponseWriter: w}
-			core.ServeHTTP(rec, r)
-			if rec.status == 0 {
-				rec.status = http.StatusOK
-			}
-			if jsonLog != nil {
-				line, err := json.Marshal(accessLogEntry{
-					Timestamp:  start.UTC(),
-					Method:     r.Method,
-					Path:       requestPath,
-					Status:     rec.status,
-					Bytes:      rec.bytes,
-					DurationUS: time.Since(start).Microseconds(),
-					Note:       rec.note,
-				})
-				if err != nil {
-					log.Printf("encoding access log: %v", err)
-					return
-				}
-				jsonLog.Printf("%s", line)
-				return
-			}
-			note := ""
-			if rec.note != "" {
-				note = " [" + rec.note + "]"
-			}
-			// Omit raw query strings in both text and JSON access logs so query tokens/codes never leak to stderr.
-			log.Printf("%s %d %s (%d B)%s %s", r.Method, rec.status, requestPath, rec.bytes, note, time.Since(start).Round(time.Microsecond))
-		})
-	}
+	handler := wrapAccessLogger(core, cfg.Quiet, cfg.LogFormat)
 
 	return &ServerRuntime{
 		Handler: handler,
@@ -987,7 +924,7 @@ EXAMPLES:
 
   # 8. Convert an existing nginx.conf -> zerven.json, validate & generate systemd service
   zerven from-nginx /etc/nginx/sites-enabled/app.conf -out /etc/zerven/zerven.json
-  zerven validate -config /etc/zerven/zerven.json
+  zerven validate -strict -config /etc/zerven/zerven.json
   zerven service -config /etc/zerven/zerven.json -addr :443
 
   # 9. Generate a salted PBKDF2-SHA256 HTTP Basic Auth credential for staging / admin routes
@@ -1079,7 +1016,7 @@ func main() {
 	burstFlag := flag.Int("burst", 0, "Per-IP token-bucket burst allowance (defaults to ceil(-rate))")
 	trustProxyFlag := flag.Bool("trust-proxy", false, "Trust X-Forwarded-* headers from all peers (prefer -trusted-proxies outside isolated pods)")
 	flag.Var(&trustedProxyFlags, "trusted-proxies", "Comma-separated CIDR(s) or IP(s) allowed to supply X-Forwarded-* / X-Real-IP headers")
-	maxBodyBytesFlag := flag.Int64("max-body-bytes", 0, "Maximum proxied request body size in bytes (0 = unlimited streaming)")
+	maxBodyBytesFlag := flag.Int64("max-body-bytes", 0, "Maximum proxied request body size in bytes (default 10 MiB; pass -max-body-bytes 0 for unlimited)")
 
 	envPrefixFlag := flag.String("env-prefix", "", "Comma-separated env var prefixes to inject in-memory into index.html & /__env.js (e.g. PUBLIC_)")
 	envGlobalFlag := flag.String("env-global", "__ENV__", "Window global variable name for runtime env injection (window.<name>)")
@@ -1096,7 +1033,7 @@ func main() {
 	validateFlag := flag.Bool("validate", false, "Validate configuration, routes, virtual hosts & TLS certs and exit 0/1 (or run: zerven validate)")
 	serviceFlag := flag.Bool("service", false, "Print a hardened non-root Linux systemd unit file and exit (or run: zerven service)")
 	fromNginxFlag := flag.Bool("from-nginx", false, "Audit & convert nginx.conf file(s) into zerven.json (or run: zerven from-nginx)")
-	strictFlag := flag.Bool("strict", false, "Exit with code 2 from 'zerven from-nginx' when manual-review items exist (CI gate)")
+	strictFlag := flag.Bool("strict", false, "Fail 'zerven from-nginx' on manual-review items (exit 2) or 'zerven validate' on security warnings (exit 1)")
 	hashPasswordFlag := flag.String("hash-password", "", "Generate PBKDF2-SHA256 (600k iter) basic-auth hash for username (reads stdin or ZERVEN_PASSWORD)")
 	outFlag := flag.String("out", "", "Optional output file path for 'zerven service' or 'zerven from-nginx'")
 	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2; auto-reloads on renewal)")
@@ -1256,42 +1193,49 @@ func main() {
 		}
 	}
 
+	cliExplicit := make(map[string]bool)
+	flag.CommandLine.Visit(func(fl *flag.Flag) { cliExplicit[fl.Name] = true })
+	if flag.NArg() > 0 {
+		cliExplicit["root"] = true
+	}
+
 	buildConfigFromFlagsAndFile := func() (Config, error) {
 		c := Config{
-			RootDir:           rootDir,
-			SPAMode:           *spaFlag,
-			DirListing:        *listFlag,
-			EnableCompression: *gzipFlag,
-			EnableCORS:        *corsFlag,
-			Quiet:             *quietFlag,
-			LogFormat:         *logFormatFlag,
-			ImmutablePrefixes: immPrefixes,
-			ProxyRules:        proxyFlags,
-			ProxyStrip:        *proxyStripFlag,
-			LBStrategy:        *lbStrategyFlag,
-			LBHealthPath:      *lbHealthPathFlag,
-			LBHealthInterval:  *lbHealthIntervalFlag,
-			RewriteSpecs:      rewriteFlags,
-			RatePerSec:        *rateFlag,
-			RateBurst:         *burstFlag,
-			TrustProxy:        *trustProxyFlag,
-			TrustedProxies:    trustedProxyFlags,
-			MaxBodyBytes:      *maxBodyBytesFlag,
-			EnvPrefix:         *envPrefixFlag,
-			EnvGlobal:         *envGlobalFlag,
-			DebugHeaders:      *debugHeadersFlag,
-			Watch:             *watchFlag,
-			HTTPS:             *httpsFlag,
-			TLSCert:           *tlsCertFlag,
-			TLSKey:            *tlsKeyFlag,
-			BasicAuthSpecs:    basicAuthFlags,
+			RootDir:               rootDir,
+			SPAMode:               *spaFlag,
+			DirListing:            *listFlag,
+			EnableCompression:     *gzipFlag,
+			EnableCORS:            *corsFlag,
+			Quiet:                 *quietFlag,
+			LogFormat:             *logFormatFlag,
+			ImmutablePrefixes:     immPrefixes,
+			ProxyRules:            proxyFlags,
+			ProxyStrip:            *proxyStripFlag,
+			LBStrategy:            *lbStrategyFlag,
+			LBHealthPath:          *lbHealthPathFlag,
+			LBHealthInterval:      *lbHealthIntervalFlag,
+			RewriteSpecs:          rewriteFlags,
+			RatePerSec:            *rateFlag,
+			RateBurst:             *burstFlag,
+			TrustProxy:            *trustProxyFlag,
+			TrustedProxies:        trustedProxyFlags,
+			MaxBodyBytes:          *maxBodyBytesFlag,
+			MaxBodyBytesUnlimited: cliExplicit["max-body-bytes"] && *maxBodyBytesFlag == 0,
+			EnvPrefix:             *envPrefixFlag,
+			EnvGlobal:             *envGlobalFlag,
+			DebugHeaders:          *debugHeadersFlag,
+			Watch:                 *watchFlag,
+			HTTPS:                 *httpsFlag,
+			TLSCert:               *tlsCertFlag,
+			TLSKey:                *tlsKeyFlag,
+			BasicAuthSpecs:        basicAuthFlags,
 		}
 		if *configFlag != "" {
 			if err := applyConfigFile(*configFlag, flag.CommandLine, &c); err != nil {
 				return Config{}, fmt.Errorf("config %q: %w", *configFlag, err)
 			}
 		}
-		return c, nil
+		return AnchorConfigPaths(c, *configFlag, cliExplicit), nil
 	}
 
 	if *serviceFlag {
@@ -1329,7 +1273,17 @@ func main() {
 	}
 
 	if *validateFlag {
-		if vErr := ValidateConfig(cfg); vErr != nil {
+		var warnings []string
+		var vErr error
+		if *strictFlag {
+			warnings, vErr = ValidateConfigStrict(cfg)
+		} else {
+			warnings, vErr = InspectConfig(cfg)
+		}
+		for _, w := range warnings {
+			fmt.Fprintf(os.Stderr, "  warning: %s\n", w)
+		}
+		if vErr != nil {
 			if errors.Is(vErr, fs.ErrPermission) {
 				fmt.Fprintf(os.Stderr, "zerven validate failed: %v (hint: file requires elevated read permissions, e.g. root-owned TLS key — try running with sudo)\n", vErr)
 			} else {
@@ -1341,8 +1295,8 @@ func main() {
 		if src == "" {
 			src = "CLI flags"
 		}
-		fmt.Printf("zerven validate: configuration (%s) is valid (sites=%d pools=%d rewrites=%d)\n",
-			src, len(cfg.Sites), len(cfg.ProxyRules), len(cfg.RewriteSpecs))
+		fmt.Printf("zerven validate: configuration (%s) is valid (sites=%d pools=%d rewrites=%d warnings=%d)\n",
+			src, len(cfg.Sites), len(cfg.ProxyRules), len(cfg.RewriteSpecs), len(warnings))
 		return
 	}
 

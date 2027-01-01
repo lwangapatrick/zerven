@@ -24,8 +24,9 @@ const (
 	NginxStatusManualReview      = "MANUAL REVIEW"
 	NginxStatusNotApplicable     = "NOT APPLICABLE"
 
-	maxNginxIncludeDepth = 8
-	maxNginxIncludeFiles = 128
+	maxNginxIncludeDepth       = 8
+	maxNginxIncludeFiles       = 128
+	nginxDefaultClientMaxBytes = int64(1 << 20) // NGINX's built-in 1m default client_max_body_size
 )
 
 // NginxReportItem records the disposition of a single NGINX directive or block header.
@@ -304,10 +305,46 @@ type exportedJSONConfig struct {
 	Rewrite      []string                      `json:"rewrite,omitempty"`
 	Rate         float64                       `json:"rate,omitempty"`
 	Burst        int                           `json:"burst,omitempty"`
-	MaxBodyBytes int64                         `json:"max-body-bytes,omitempty"`
+	MaxBodyBytes *int64                        `json:"max-body-bytes,omitempty"`
 	TLSCert      string                        `json:"tls-cert,omitempty"`
 	TLSKey       string                        `json:"tls-key,omitempty"`
 	Sites        map[string]exportedJSONConfig `json:"sites,omitempty"`
+}
+
+// nginxListenerIR captures a parsed `listen` directive inside an NGINX `server` block
+// without guessing TLS from port numbers.
+type nginxListenerIR struct {
+	bindScope        string
+	port             string
+	hasSSL           bool
+	hasDefaultServer bool
+	itemIdx          int
+}
+
+func (l nginxListenerIR) tupleKey() string {
+	mode := "plain"
+	if l.hasSSL {
+		mode = "ssl"
+	}
+	return fmt.Sprintf("%s:%s+%s", l.bindScope, l.port, mode)
+}
+
+type nginxServerIR struct {
+	hosts            []string
+	serverNameFile   string
+	serverNameLine   int
+	cfg              exportedJSONConfig
+	listeners        []nginxListenerIR
+	listenerKeys     map[string]bool
+	hasSSLListener   bool
+	hasDefaultServer bool
+	explicitTLSCert  string
+	explicitTLSKey   string
+	tlsCertItemIdx   int
+	tlsKeyItemIdx    int
+	serverItemIdx    int
+	file             string
+	line             int
 }
 
 // ConvertNginxFiles reads one or more standalone `nginx.conf` / `sites-enabled/*.conf`
@@ -553,6 +590,23 @@ func auditNotApplicableSubtree(res *NginxImportResult, st nginxStmt, note string
 	}
 }
 
+func int64Ptr(v int64) *int64 { return &v }
+
+func mergeServerMaxBodyOverride(dst **int64, next int64) {
+	if *dst == nil {
+		*dst = int64Ptr(next)
+		return
+	}
+	// Within a single server block, if one location sets 0 (unlimited) or a larger body cap, preserve the wider route allowance.
+	if **dst == 0 || next == 0 {
+		*dst = int64Ptr(0)
+		return
+	}
+	if next > **dst {
+		*dst = int64Ptr(next)
+	}
+}
+
 func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (*NginxImportResult, error) {
 	res := &NginxImportResult{}
 	initialASTNodes := countASTStatements(ast)
@@ -606,7 +660,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 
 	upstreams := make(map[string]parsedUpstream)
 	var globalRate float64
-	var globalMaxBody int64
+	httpMaxBody := nginxDefaultClientMaxBytes // Preserve NGINX's 1m default when omitted rather than opening unlimited 0!
 	var globalGzip *bool
 	var httpDefaults exportedJSONConfig
 	globalStrategy := ""
@@ -696,7 +750,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		case "client_max_body_size":
 			if st.Block == nil && len(st.Args) >= 2 {
 				if nBytes, ok := parseNginxByteSize(st.Args[1]); ok {
-					globalMaxBody = nBytes
+					httpMaxBody = nBytes
 					res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("max-body-bytes=%d", nBytes),
 						"enforced request body cap on reverse-proxied requests (0 disables limit)")
 					continue
@@ -715,7 +769,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 			if st.Block == nil && len(st.Args) >= 2 {
 				httpDefaults.TLSCert = st.Args[1]
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-cert=%q", httpDefaults.TLSCert),
-					"HTTP-level TLS certificate inherited by server blocks without their own ssl_certificate")
+					"HTTP-level TLS certificate inherited only by SSL-enabled server blocks without their own ssl_certificate")
 			} else {
 				auditManualSubtree(res, st, "malformed HTTP-level ssl_certificate directive", "nested directive")
 			}
@@ -723,7 +777,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 			if st.Block == nil && len(st.Args) >= 2 {
 				httpDefaults.TLSKey = st.Args[1]
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-key=%q", httpDefaults.TLSKey),
-					"HTTP-level TLS private key inherited by server blocks without their own ssl_certificate_key")
+					"HTTP-level TLS private key inherited only by SSL-enabled server blocks without their own ssl_certificate_key")
 			} else {
 				auditManualSubtree(res, st, "malformed HTTP-level ssl_certificate_key directive", "nested directive")
 			}
@@ -739,7 +793,6 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		case "limit_conn_zone":
 			auditManualSubtree(res, st, "concurrent-connection zone limit has no zerven equivalent (only request-rate token bucket is supported)", "nested directive")
 		default:
-			// Do NOT call auditCommonDirective with a discarded dummy config for route-mutating directives (`try_files`, `rewrite`, `proxy_pass`, `autoindex`, `add_header`, `limit_req`, etc.) at `http` scope!
 			auditManualSubtree(res, st,
 				fmt.Sprintf("HTTP-level directive %q outside a 'server { ... }' block is not inherited automatically — move into target server block(s) or review manually", st.Args[0]),
 				fmt.Sprintf("nested directive inside HTTP-level %q requires manual review", st.Args[0]))
@@ -750,55 +803,72 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		return nil, errors.New("no 'server { ... }' blocks found in nginx configuration")
 	}
 
-	type convertedServer struct {
-		hosts          []string
-		serverNameFile string
-		serverNameLine int
-		cfg            exportedJSONConfig
-		listeners      map[string]bool
-		file           string
-		line           int
-	}
-	var servers []convertedServer
+	var servers []nginxServerIR
 	activeListeners := make(map[string]bool)
+	anySSLListener := false
+	anyActiveTLSCertPair := false
+	var defaultServerItemIndices []int
 
 	for _, sb := range serverBlocks {
-		hosts, snFile, snLine, scfg, listeners, skipAsHTTPSRedirect := auditServerBlock(res, sb, upstreams, httpDefaults)
+		sv, skipAsHTTPSRedirect := auditServerBlock(res, sb, upstreams, httpDefaults)
 		if skipAsHTTPSRedirect {
 			continue
 		}
-		for lKey := range listeners {
+		for lKey := range sv.listenerKeys {
 			activeListeners[lKey] = true
 		}
-		servers = append(servers, convertedServer{
-			hosts:          hosts,
-			serverNameFile: snFile,
-			serverNameLine: snLine,
-			cfg:            scfg,
-			listeners:      listeners,
-			file:           sb.File,
-			line:           sb.Line,
-		})
+		if sv.hasSSLListener {
+			anySSLListener = true
+		}
+		if sv.cfg.TLSCert != "" && sv.cfg.TLSKey != "" {
+			anyActiveTLSCertPair = true
+		}
+		for _, ln := range sv.listeners {
+			if ln.hasDefaultServer {
+				defaultServerItemIndices = append(defaultServerItemIndices, ln.itemIdx)
+			}
+		}
+		servers = append(servers, sv)
 	}
 
 	if len(servers) == 0 {
 		return nil, errors.New("only HTTP->HTTPS redirect stub blocks were found; provide at least one active server block")
 	}
 
-	// Compare full listener tuples (bind-IP + port + TLS mode), not port alone!
+	// Never silently downgrade `listen ... ssl` without any certificate pair to plain HTTP!
+	if anySSLListener && !anyActiveTLSCertPair {
+		for _, sv := range servers {
+			for _, ln := range sv.listeners {
+				if ln.hasSSL && ln.itemIdx >= 0 {
+					upgradeItemToManualReview(res, ln.itemIdx,
+						"listen ... ssl requires ssl_certificate and ssl_certificate_key; without them zerven would start plain HTTP instead of TLS")
+				}
+			}
+		}
+	}
+
+	// Detect duplicate `default_server` flags across active servers.
+	if len(defaultServerItemIndices) > 1 {
+		for _, itemIdx := range defaultServerItemIndices[1:] {
+			upgradeItemToManualReview(res, itemIdx,
+				"multiple active server blocks declare 'default_server' — consolidate to at most one default server manually")
+		}
+	}
+
+	// Compare full listener tuples (bind-IP + port + TLS mode) and upgrade ALL conflicting active `listen` directives!
 	if len(activeListeners) > 1 {
 		var llist []string
 		for lk := range activeListeners {
 			llist = append(llist, lk)
 		}
 		sort.Strings(llist)
-		markMultiListenerManualReview(res, llist)
+		markMultiListenerManualReview(res, servers, llist)
 	}
 
 	var out exportedJSONConfig
 	out.LogFormat = "json"
 	out.Rate = globalRate
-	out.MaxBodyBytes = globalMaxBody
+	out.MaxBodyBytes = int64Ptr(httpMaxBody)
 	out.Gzip = globalGzip
 	out.Quiet = httpDefaults.Quiet
 	out.LBStrategy = globalStrategy
@@ -828,8 +898,8 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		if src.Burst > dst.Burst {
 			dst.Burst = src.Burst
 		}
-		if src.MaxBodyBytes > dst.MaxBodyBytes {
-			dst.MaxBodyBytes = src.MaxBodyBytes
+		if src.MaxBodyBytes != nil {
+			dst.MaxBodyBytes = int64Ptr(*src.MaxBodyBytes)
 		}
 		if dst.TLSCert == "" {
 			dst.TLSCert = src.TLSCert
@@ -846,22 +916,28 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 	} else {
 		out.Sites = make(map[string]exportedJSONConfig)
 		seenDefaultCatchAll := false
-		for idx, sv := range servers {
+		for _, sv := range servers {
 			if sv.cfg.Burst > out.Burst {
 				out.Burst = sv.cfg.Burst
-			}
-			if sv.cfg.MaxBodyBytes > out.MaxBodyBytes {
-				out.MaxBodyBytes = sv.cfg.MaxBodyBytes
-			}
-			hostKeys := sv.hosts
-			if len(hostKeys) == 0 {
-				hostKeys = []string{fmt.Sprintf("site-%d.local", idx+1)}
 			}
 			targetFile, targetLine := sv.serverNameFile, sv.serverNameLine
 			if targetLine == 0 {
 				targetFile, targetLine = sv.file, sv.line
 			}
-			for _, h := range hostKeys {
+
+			// Never invent synthetic `site-N.local` hostnames when `server_name` is omitted in multi-server configs!
+			if len(sv.hosts) == 0 {
+				if sv.hasDefaultServer && !seenDefaultCatchAll {
+					seenDefaultCatchAll = true
+					applyCatchAllFields(&out, sv.cfg)
+				} else {
+					upgradeItemToManualReview(res, sv.serverItemIdx,
+						"server block in multi-server configuration omits 'server_name' — specify an explicit server_name or '_' catch-all manually")
+				}
+				continue
+			}
+
+			for _, h := range sv.hosts {
 				if h == "_" || h == "" {
 					if seenDefaultCatchAll {
 						markDirectiveAtLocationManualReview(res, targetFile, targetLine, "multiple catch-all ('_') server blocks detected — consolidate default server routes manually")
@@ -906,6 +982,9 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 // `MANUAL REVIEW` while adjusting the bucket counters so `TotalDirectives`
 // remains strictly equal to the AST node count.
 func upgradeItemToManualReview(res *NginxImportResult, idx int, newNote string) {
+	if idx < 0 || idx >= len(res.Items) {
+		return
+	}
 	old := res.Items[idx].Status
 	if old == NginxStatusManualReview {
 		res.Items[idx].Note = newNote
@@ -924,18 +1003,28 @@ func upgradeItemToManualReview(res *NginxImportResult, idx int, newNote string) 
 	res.ManualReviewCount++
 }
 
-func markMultiListenerManualReview(res *NginxImportResult, listeners []string) {
+func markMultiListenerManualReview(res *NginxImportResult, servers []nginxServerIR, listeners []string) {
 	msg := fmt.Sprintf("incompatible active listeners %v across server blocks (differing in port, bind IP, or TLS mode) — a single zerven instance binds one listener; split across separate units or an edge proxy", listeners)
-	for i := len(res.Items) - 1; i >= 0; i-- {
-		if strings.HasPrefix(res.Items[i].Directive, "listen ") && res.Items[i].Status != NginxStatusManualReview {
-			upgradeItemToManualReview(res, i, msg)
-			return
+	upgraded := 0
+	for _, sv := range servers {
+		if len(sv.listeners) == 0 {
+			upgradeItemToManualReview(res, sv.serverItemIdx, msg)
+			upgraded++
+			continue
+		}
+		for _, ln := range sv.listeners {
+			if ln.itemIdx >= 0 {
+				upgradeItemToManualReview(res, ln.itemIdx, msg)
+				upgraded++
+			}
 		}
 	}
-	for i := len(res.Items) - 1; i >= 0; i-- {
-		if res.Items[i].Directive == "server" {
-			upgradeItemToManualReview(res, i, msg)
-			return
+	if upgraded == 0 {
+		for i := len(res.Items) - 1; i >= 0; i-- {
+			if res.Items[i].Directive == "server" {
+				upgradeItemToManualReview(res, i, msg)
+				return
+			}
 		}
 	}
 }
@@ -1044,19 +1133,25 @@ func auditPort80RedirectStubTree(res *NginxImportResult, sb nginxStmt) {
 	}
 }
 
-func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, httpDefaults exportedJSONConfig) (hosts []string, snFile string, snLine int, cfg exportedJSONConfig, listeners map[string]bool, isHTTPSRedirectStub bool) {
-	listeners = make(map[string]bool)
+func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, httpDefaults exportedJSONConfig) (sv nginxServerIR, isHTTPSRedirectStub bool) {
+	sv.listenerKeys = make(map[string]bool)
+	sv.tlsCertItemIdx = -1
+	sv.tlsKeyItemIdx = -1
+	sv.file = sb.File
+	sv.line = sb.Line
+
 	if isPurePort80HTTPSRedirectStub(sb.Block) {
 		auditPort80RedirectStubTree(res, sb)
-		return nil, "", 0, cfg, listeners, true
+		return sv, true
 	}
 
-	// Inherit HTTP-level defaults (`root`, `ssl_certificate`, `ssl_certificate_key`, `quiet`) unless overridden by the server block.
-	cfg.Root = httpDefaults.Root
-	cfg.TLSCert = httpDefaults.TLSCert
-	cfg.TLSKey = httpDefaults.TLSKey
-	cfg.Quiet = httpDefaults.Quiet
+	// Inherit HTTP-level `root` and `quiet` immediately; TLS certificates are resolved
+	// below ONLY after inspecting the server's parsed `listen` directives so plain
+	// `listen 80;` blocks never accidentally inherit `tls-cert` and boot HTTPS on port 80!
+	sv.cfg.Root = httpDefaults.Root
+	sv.cfg.Quiet = httpDefaults.Quiet
 
+	sv.serverItemIdx = len(res.Items)
 	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConverted, "virtual-host", "parsed server block")
 	for _, st := range sb.Block {
 		if len(st.Args) == 0 {
@@ -1068,22 +1163,74 @@ func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string
 				auditManualSubtree(res, st, "unexpected block on server_name", "nested directive")
 				continue
 			}
-			snFile, snLine = st.File, st.Line
+			sv.serverNameFile, sv.serverNameLine = st.File, st.Line
 			for _, h := range st.Args[1:] {
-				hosts = append(hosts, strings.TrimSpace(h))
+				sv.hosts = append(sv.hosts, strings.TrimSpace(h))
 			}
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, strings.Join(hosts, ","), "mapped server_name to virtual host")
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, strings.Join(sv.hosts, ","), "mapped server_name to virtual host")
 		case "location":
-			auditLocationBlock(res, st, &cfg, upstreams, listeners)
+			auditLocationBlock(res, st, &sv.cfg, upstreams, &sv)
 		default:
-			auditCommonDirective(res, st, &cfg, "/", upstreams, listeners)
+			auditCommonDirective(res, st, &sv.cfg, "/", upstreams, &sv)
 		}
 	}
-	// If the server block configured `ssl_certificate` without `listen ... ssl` (or vice-versa, `ssl` listener inherited HTTP-level certs), record TLS mode consistently.
-	if cfg.TLSCert != "" && len(listeners) == 0 {
-		listeners["*:443+ssl"] = true
+
+	for _, ln := range sv.listeners {
+		sv.listenerKeys[ln.tupleKey()] = true
+		if ln.hasSSL {
+			sv.hasSSLListener = true
+		}
+		if ln.hasDefaultServer {
+			sv.hasDefaultServer = true
+		}
 	}
-	return hosts, snFile, snLine, cfg, listeners, false
+
+	if len(sv.listeners) > 0 && !sv.hasSSLListener {
+		// Server explicitly listens only on plain HTTP (no `ssl` parameter on any `listen` line).
+		// Do NOT attach `tls-cert` / `tls-key`, and flag any explicit server-level `ssl_certificate` as MANUAL REVIEW!
+		sv.cfg.TLSCert = ""
+		sv.cfg.TLSKey = ""
+		if sv.explicitTLSCert != "" && sv.tlsCertItemIdx >= 0 {
+			upgradeItemToManualReview(res, sv.tlsCertItemIdx,
+				"ssl_certificate configured on plain HTTP server without 'listen ... ssl' — add 'ssl' to listen or remove certificate so port does not switch to HTTPS")
+		}
+		if sv.explicitTLSKey != "" && sv.tlsKeyItemIdx >= 0 {
+			upgradeItemToManualReview(res, sv.tlsKeyItemIdx,
+				"ssl_certificate_key configured on plain HTTP server without 'listen ... ssl' — add 'ssl' to listen or remove key")
+		}
+	} else {
+		cert := sv.explicitTLSCert
+		if cert == "" {
+			cert = httpDefaults.TLSCert
+		}
+		key := sv.explicitTLSKey
+		if key == "" {
+			key = httpDefaults.TLSKey
+		}
+		sv.cfg.TLSCert = cert
+		sv.cfg.TLSKey = key
+		if (cert == "") != (key == "") {
+			idx := sv.tlsCertItemIdx
+			if idx < 0 {
+				idx = sv.tlsKeyItemIdx
+			}
+			if idx < 0 {
+				idx = sv.serverItemIdx
+			}
+			upgradeItemToManualReview(res, idx,
+				"ssl_certificate and ssl_certificate_key must both be provided together")
+		}
+		if len(sv.listeners) == 0 {
+			if cert != "" && key != "" {
+				sv.listenerKeys["*:443+ssl"] = true
+				sv.hasSSLListener = true
+			} else {
+				sv.listenerKeys["*:80+plain"] = true
+			}
+		}
+	}
+
+	return sv, false
 }
 
 func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
@@ -1145,7 +1292,7 @@ func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
 	return hasHTTPSReturn
 }
 
-func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream, ports map[string]bool) {
+func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream, sv *nginxServerIR) {
 	locPrefix, locMod := parseLocationHeader(locStmt.Args[1:])
 	if locPrefix == "" || locStmt.Block == nil {
 		auditManualSubtree(res, locStmt, "malformed location block", "child directive inside malformed location block")
@@ -1174,10 +1321,10 @@ func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exported
 			continue
 		}
 		if lst.Args[0] == "location" {
-			auditLocationBlock(res, lst, cfg, upstreams, ports)
+			auditLocationBlock(res, lst, cfg, upstreams, sv)
 			continue
 		}
-		auditCommonDirective(res, lst, cfg, locPrefix, upstreams, ports)
+		auditCommonDirective(res, lst, cfg, locPrefix, upstreams, sv)
 	}
 }
 
@@ -1206,7 +1353,7 @@ func parseListenHostPort(args []string) (host, port string) {
 	return first, ""
 }
 
-func auditListenDirective(res *NginxImportResult, st nginxStmt, listeners map[string]bool) {
+func auditListenDirective(res *NginxImportResult, st nginxStmt, sv *nginxServerIR) {
 	if len(st.Args) < 2 {
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed listen directive")
 		return
@@ -1242,9 +1389,6 @@ func auditListenDirective(res *NginxImportResult, st nginxStmt, listeners map[st
 			port = "80"
 		}
 	}
-	if port == "443" {
-		hasSSL = true
-	}
 	nonWildcardHost := host != "" && host != "*" && host != "0.0.0.0" && host != "::" && host != "[::]"
 	bindScope := "*"
 	if nonWildcardHost {
@@ -1254,8 +1398,23 @@ func auditListenDirective(res *NginxImportResult, st nginxStmt, listeners map[st
 	if hasSSL {
 		modeTag = "ssl"
 	}
-	if listeners != nil {
-		listeners[fmt.Sprintf("%s:%s+%s", bindScope, port, modeTag)] = true
+
+	itemIdx := len(res.Items)
+	if sv != nil {
+		sv.listeners = append(sv.listeners, nginxListenerIR{
+			bindScope:        bindScope,
+			port:             port,
+			hasSSL:           hasSSL,
+			hasDefaultServer: hasDefaultServer,
+			itemIdx:          itemIdx,
+		})
+	}
+
+	// Never silently infer TLS from port 443 when `ssl` is omitted in NGINX!
+	if port == "443" && !hasSSL {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, ":443",
+			"listen on port 443 without 'ssl' serves plain HTTP in NGINX — add 'ssl' explicitly or confirm plain-HTTP intent manually")
+		return
 	}
 	if nonWildcardHost {
 		targetAddr := net.JoinHostPort(strings.Trim(host, "[]"), port)
@@ -1273,7 +1432,7 @@ func auditListenDirective(res *NginxImportResult, st nginxStmt, listeners map[st
 		fmt.Sprintf("listener (%s, %s) is selected via '-addr %s' or systemd ExecStart rather than zerven.json", target, modeTag, target))
 }
 
-func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream, ports map[string]bool) {
+func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream, sv *nginxServerIR) {
 	if len(st.Args) == 0 {
 		return
 	}
@@ -1311,7 +1470,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 
 	switch name {
 	case "listen":
-		auditListenDirective(res, st, ports)
+		auditListenDirective(res, st, sv)
 
 	case "root":
 		if cfg != nil && len(st.Args) >= 2 && (locPrefix == "/" || cfg.Root == "") {
@@ -1365,17 +1524,27 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 
 	case "ssl_certificate":
 		if cfg != nil && len(st.Args) >= 2 {
-			cfg.TLSCert = st.Args[1]
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-cert=%q", cfg.TLSCert),
-				"zerven reloads renewed PEM files on mtime/size change (or via systemd LoadCredential + reload when keys are root-only)")
+			if sv != nil {
+				sv.explicitTLSCert = st.Args[1]
+				sv.tlsCertItemIdx = len(res.Items)
+			} else {
+				cfg.TLSCert = st.Args[1]
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-cert=%q", st.Args[1]),
+				"zerven reloads renewed PEM files on mtime/size change (or via systemd LoadCredential + restart hook when keys are root-only)")
 		} else {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed ssl_certificate directive")
 		}
 
 	case "ssl_certificate_key":
 		if cfg != nil && len(st.Args) >= 2 {
-			cfg.TLSKey = st.Args[1]
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-key=%q", cfg.TLSKey),
+			if sv != nil {
+				sv.explicitTLSKey = st.Args[1]
+				sv.tlsKeyItemIdx = len(res.Items)
+			} else {
+				cfg.TLSKey = st.Args[1]
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-key=%q", st.Args[1]),
 				"paired TLS private key (use 'zerven service -config ...' for LoadCredential access to 0600 root-owned Certbot keys)")
 		} else {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed ssl_certificate_key directive")
@@ -1482,7 +1651,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 
 	case "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "",
-			"zerven uses 5s dial timeout & clears write deadlines on proxied streams; verify if custom upstream read/write timeout enforcement is required")
+			"zerven uses 5s dial timeout & 60s sliding per-chunk write deadlines on proxied streams; verify if custom upstream read/write timeout enforcement is required")
 
 	case "add_header", "expires":
 		joined := strings.ToLower(strings.Join(st.Args[1:], " "))
@@ -1525,9 +1694,7 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 	case "client_max_body_size":
 		if cfg != nil && len(st.Args) >= 2 {
 			if nBytes, ok := parseNginxByteSize(st.Args[1]); ok {
-				if nBytes > cfg.MaxBodyBytes {
-					cfg.MaxBodyBytes = nBytes
-				}
+				mergeServerMaxBodyOverride(&cfg.MaxBodyBytes, nBytes)
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("max-body-bytes=%d", nBytes),
 					"enforced request body size cap on reverse-proxied requests")
 				return

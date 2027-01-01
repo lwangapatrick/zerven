@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -70,7 +72,10 @@ func applyFieldsToConfig(file *fileConfig, explicit map[string]bool, cfg *Config
 	useFileValue(explicit["burst"], &cfg.RateBurst, file.RateBurst)
 	useFileValue(explicit["trust-proxy"], &cfg.TrustProxy, file.TrustProxy)
 	useFileValue(explicit["trusted-proxies"], &cfg.TrustedProxies, file.TrustedProxies)
-	useFileValue(explicit["max-body-bytes"], &cfg.MaxBodyBytes, file.MaxBodyBytes)
+	if !explicit["max-body-bytes"] && file.MaxBodyBytes != nil {
+		cfg.MaxBodyBytes = *file.MaxBodyBytes
+		cfg.MaxBodyBytesUnlimited = *file.MaxBodyBytes == 0
+	}
 	useFileValue(explicit["env-prefix"], &cfg.EnvPrefix, file.EnvPrefix)
 	useFileValue(explicit["env-global"], &cfg.EnvGlobal, file.EnvGlobal)
 	useFileValue(explicit["debug-headers"], &cfg.DebugHeaders, file.DebugHeaders)
@@ -129,28 +134,36 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 			if len(siteFC.Sites) > 0 {
 				return fmt.Errorf("sites[%q]: nested sites are not supported", hostKey)
 			}
+			if siteFC.HTTPS != nil {
+				return fmt.Errorf("sites[%q]: 'https' is a listener-level setting and cannot be configured per site", hostKey)
+			}
+			if siteFC.Watch != nil {
+				return fmt.Errorf("sites[%q]: 'watch' is a listener-level setting and cannot be configured per site", hostKey)
+			}
 			if _, err := normalizeSitePattern(hostKey); err != nil {
 				return err
 			}
 			siteCfg := Config{
-				EnableCompression: cfg.EnableCompression,
-				EnableCORS:        cfg.EnableCORS,
-				Quiet:             cfg.Quiet,
-				LogFormat:         cfg.LogFormat,
-				ImmutablePrefixes: append([]string(nil), cfg.ImmutablePrefixes...),
-				ProxyStrip:        cfg.ProxyStrip,
-				LBStrategy:        cfg.LBStrategy,
-				LBHealthPath:      cfg.LBHealthPath,
-				LBHealthInterval:  cfg.LBHealthInterval,
-				RatePerSec:        cfg.RatePerSec,
-				RateBurst:         cfg.RateBurst,
-				TrustProxy:        cfg.TrustProxy,
-				TrustedProxies:    append([]string(nil), cfg.TrustedProxies...),
-				MaxBodyBytes:      cfg.MaxBodyBytes,
-				EnvGlobal:         cfg.EnvGlobal,
-				Environ:           cfg.Environ,
-				DebugHeaders:      cfg.DebugHeaders,
-				BasicAuthSpecs:    append([]string(nil), cfg.BasicAuthSpecs...),
+				EnableCompression:     cfg.EnableCompression,
+				EnableCORS:            cfg.EnableCORS,
+				Quiet:                 cfg.Quiet,
+				LogFormat:             cfg.LogFormat,
+				ImmutablePrefixes:     append([]string(nil), cfg.ImmutablePrefixes...),
+				ProxyStrip:            cfg.ProxyStrip,
+				LBStrategy:            cfg.LBStrategy,
+				LBHealthPath:          cfg.LBHealthPath,
+				LBHealthInterval:      cfg.LBHealthInterval,
+				RatePerSec:            cfg.RatePerSec,
+				RateBurst:             cfg.RateBurst,
+				TrustProxy:            cfg.TrustProxy,
+				TrustedProxies:        append([]string(nil), cfg.TrustedProxies...),
+				MaxBodyBytes:          cfg.MaxBodyBytes,
+				MaxBodyBytesUnlimited: cfg.MaxBodyBytesUnlimited,
+				EnvPrefix:             cfg.EnvPrefix,
+				EnvGlobal:             cfg.EnvGlobal,
+				Environ:               cfg.Environ,
+				DebugHeaders:          cfg.DebugHeaders,
+				BasicAuthSpecs:        append([]string(nil), cfg.BasicAuthSpecs...),
 			}
 			if err := applyFieldsToConfig(siteFC, noExplicit, &siteCfg); err != nil {
 				return fmt.Errorf("sites[%q]: %w", hostKey, err)
@@ -166,4 +179,64 @@ func useFileValue[T any](explicit bool, dst, value *T) {
 	if !explicit && value != nil {
 		*dst = *value
 	}
+}
+
+func anchorOnePath(p, baseDir string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return ""
+	}
+	if filepath.IsAbs(s) {
+		return filepath.Clean(s)
+	}
+	if baseDir != "" {
+		return filepath.Clean(filepath.Join(baseDir, s))
+	}
+	if abs, err := filepath.Abs(filepath.Clean(s)); err == nil {
+		return abs
+	}
+	return filepath.Clean(s)
+}
+
+// AnchorConfigPaths resolves all relative filesystem paths (`RootDir`, `TLSCert`, `TLSKey`,
+// and per-vhost `Sites[*]`) deterministically against the directory containing `configFilePath`
+// (without `os.Stat` / `fileExists` checks that fail under `0700` directories or `CWD=/` under systemd),
+// while anchoring paths explicitly passed via CLI flags (`cliPaths`) to the caller's working directory.
+func AnchorConfigPaths(cfg Config, configFilePath string, cliExplicit ...map[string]bool) Config {
+	var explicit map[string]bool
+	if len(cliExplicit) > 0 {
+		explicit = cliExplicit[0]
+	}
+	cwd, _ := os.Getwd()
+	cfgDir := cwd
+	if strings.TrimSpace(configFilePath) != "" {
+		if absCfg, err := filepath.Abs(configFilePath); err == nil {
+			cfgDir = filepath.Dir(absCfg)
+		}
+	}
+
+	pickBase := func(flagName string) string {
+		if explicit[flagName] || strings.TrimSpace(configFilePath) == "" {
+			return cwd
+		}
+		return cfgDir
+	}
+
+	out := cfg
+	out.RootDir = anchorOnePath(out.RootDir, pickBase("root"))
+	out.TLSCert = anchorOnePath(out.TLSCert, pickBase("tls-cert"))
+	out.TLSKey = anchorOnePath(out.TLSKey, pickBase("tls-key"))
+
+	if len(cfg.Sites) > 0 {
+		anchoredSites := make(map[string]Config, len(cfg.Sites))
+		for k, sc := range cfg.Sites {
+			scCopy := sc
+			scCopy.RootDir = anchorOnePath(scCopy.RootDir, cfgDir)
+			scCopy.TLSCert = anchorOnePath(scCopy.TLSCert, cfgDir)
+			scCopy.TLSKey = anchorOnePath(scCopy.TLSKey, cfgDir)
+			anchoredSites[k] = scCopy
+		}
+		out.Sites = anchoredSites
+	}
+	return out
 }
