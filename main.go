@@ -429,12 +429,32 @@ func isNonHTMLStaticAssetPath(cp CanonicalPath) bool {
 	return known
 }
 
+type suppressHSTSContextKey struct{}
+
+func isLoopbackOrIPHost(rawHost string) bool {
+	h := normalizeHostHeader(rawHost)
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	return net.ParseIP(h) != nil
+}
+
+func shouldEmitHSTS(r *http.Request) bool {
+	if r == nil || r.TLS == nil {
+		return false
+	}
+	if suppress, _ := r.Context().Value(suppressHSTSContextKey{}).(bool); suppress {
+		return false
+	}
+	return !isLoopbackOrIPHost(r.Host)
+}
+
 func setSecurityHeaders(h http.Header, r *http.Request, enableCORS bool) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "SAMEORIGIN")
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	h.Set("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()")
-	if r != nil && r.TLS != nil {
+	if shouldEmitHSTS(r) {
 		h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 	}
 	if enableCORS {
@@ -853,6 +873,9 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	}
 
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cfg.HTTPS {
+			r = r.WithContext(context.WithValue(r.Context(), suppressHSTSContextKey{}, true))
+		}
 		ing, handled := gate.Admit(w, r)
 		if handled {
 			return

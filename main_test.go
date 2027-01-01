@@ -819,8 +819,8 @@ func TestEphemeralInMemoryTLSGeneration(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "HTTPS in RAM") {
 		t.Fatalf("HTTPS GET = %d body=%q", resp.StatusCode, string(body))
 	}
-	if resp.Header.Get("Strict-Transport-Security") == "" {
-		t.Fatal("expected Strict-Transport-Security HSTS header on HTTPS response")
+	if gotHSTS := resp.Header.Get("Strict-Transport-Security"); gotHSTS != "" {
+		t.Fatalf("expected no Strict-Transport-Security HSTS header on loopback ephemeral HTTPS, got %q", gotHSTS)
 	}
 
 	// Loopback self-healthcheck (`zerven -probe https://127.0.0.1:<port>/healthz`) succeeds against ephemeral self-signed TLS

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -452,5 +453,50 @@ func TestBasicAuthFloodFromOneIPDoesNotLockOutLegitimateUser(t *testing.T) {
 	rt.Handler.ServeHTTP(negRec2, negReq) // 2nd miss -> instant negCache hit
 	if negRec2.Code != http.StatusUnauthorized || time.Since(negStart) > 20*time.Millisecond {
 		t.Fatalf("negative cache miss or slow evaluation: code=%d elapsed=%v", negRec2.Code, time.Since(negStart))
+	}
+}
+
+func TestHSTSDisabledOnLocalHTTPSAndLoopbackButPresentOnTLSCertDomain(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "index.html", "home")
+
+	// 1. `-https` (ephemeral local dev mode) NEVER emits HSTS, regardless of Host header.
+	hDev, err := NewHandler(Config{RootDir: root, Quiet: true, HTTPS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"localhost:3000", "127.0.0.1:3000", "dev.example.com"} {
+		rec := serveOnce(t, hDev, host, "/", func(r *http.Request) {
+			r.TLS = &tls.ConnectionState{}
+		})
+		if got := rec.Header().Get("Strict-Transport-Security"); got != "" {
+			t.Fatalf("-https mode emitted HSTS for Host %q: %q", host, got)
+		}
+	}
+
+	// 2. Production `-tls-cert`/`-tls-key` omits HSTS on loopback/IP hosts, and emits HSTS on real domains.
+	certDir := t.TempDir()
+	certFile := filepath.Join(certDir, "cert.pem")
+	keyFile := filepath.Join(certDir, "key.pem")
+	writeTestCertPair(t, certFile, keyFile, "app.example.com", "unit", []string{"app.example.com"})
+
+	hProd, err := NewHandler(Config{RootDir: root, Quiet: true, TLSCert: certFile, TLSKey: keyFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, loopHost := range []string{"localhost", "localhost:8443", "sub.localhost", "127.0.0.1:8443", "[::1]:8443"} {
+		rec := serveOnce(t, hProd, loopHost, "/", func(r *http.Request) {
+			r.TLS = &tls.ConnectionState{}
+		})
+		if got := rec.Header().Get("Strict-Transport-Security"); got != "" {
+			t.Fatalf("loopback/IP Host %q emitted HSTS: %q", loopHost, got)
+		}
+	}
+
+	recDomain := serveOnce(t, hProd, "app.example.com:443", "/", func(r *http.Request) {
+		r.TLS = &tls.ConnectionState{}
+	})
+	if got := recDomain.Header().Get("Strict-Transport-Security"); !strings.Contains(got, "max-age=63072000") {
+		t.Fatalf("configured TLS domain missing HSTS header: got %q", got)
 	}
 }
