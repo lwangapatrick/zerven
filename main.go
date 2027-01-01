@@ -138,15 +138,16 @@ type Config struct {
 }
 
 type ServerRuntime struct {
-	Handler   http.Handler
-	drainMu   sync.Mutex
-	draining  bool
-	inflight  int64
-	drainCond *sync.Cond
-	limiter   *RateLimiter
-	pools     []*UpstreamPool
-	watcher   *FileWatcher
-	children  []*ServerRuntime
+	Handler    http.Handler
+	drainMu    sync.Mutex
+	draining   bool
+	inflight   int64
+	drainCond  *sync.Cond
+	limiter    *RateLimiter
+	pools      []*UpstreamPool
+	watcher    *FileWatcher
+	staticRoot *os.Root
+	children   []*ServerRuntime
 }
 
 func (sr *ServerRuntime) tryAcquireRequest() bool {
@@ -213,6 +214,9 @@ func (sr *ServerRuntime) Close() {
 func (sr *ServerRuntime) closeResources() {
 	sr.limiter.Close()
 	sr.watcher.Close()
+	if sr.staticRoot != nil {
+		_ = sr.staticRoot.Close()
+	}
 	for _, p := range sr.pools {
 		p.Close()
 	}
@@ -483,37 +487,67 @@ func etagMatches(ifNoneMatch, etag string) bool {
 	return false
 }
 
-func resolveWithinRoot(rootAbs, rootReal string, cp CanonicalPath) (string, fs.FileInfo, bool) {
+func hasNoSymlinkComponentsInRoot(staticRoot *os.Root, rel string) bool {
+	if staticRoot == nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	prefix := ""
+	for _, comp := range strings.Split(rel, "/") {
+		if comp == "" || comp == "." {
+			continue
+		}
+		if prefix == "" {
+			prefix = comp
+		} else {
+			prefix = prefix + "/" + comp
+		}
+		lfi, err := staticRoot.Lstat(prefix)
+		if err != nil || lfi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// openWithinRoot opens `cp` once through `staticRoot` (*os.Root, kernel-confined
+// traversal via Go 1.24+) and returns the open `*os.File`, its root-relative
+// `/`-separated name, and `f.Stat()` FileInfo from that exact descriptor so static
+// checks and responses never reopen a path by name. On ok == true, the caller owns `f`.
+func openWithinRoot(staticRoot *os.Root, rootKey string, cp CanonicalPath) (*os.File, string, fs.FileInfo, bool) {
+	if staticRoot == nil {
+		return nil, "", nil, false
+	}
 	relClean := cp.Clean()
 	if isSidecarPath(relClean) {
-		return "", nil, false
+		return nil, "", nil, false
 	}
-	relFromSlash := filepath.FromSlash(strings.TrimPrefix(relClean, "/"))
-	candidate := filepath.Join(rootAbs, relFromSlash)
-	relCheck, err := filepath.Rel(rootAbs, candidate)
-	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-		return "", nil, false
+	rel := "."
+	if relClean != "/" {
+		rel = strings.TrimPrefix(relClean, "/")
 	}
-	fi, err := os.Lstat(candidate)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		return "", nil, false
-	}
-	candReal, err := filepath.EvalSymlinks(candidate)
-	if err != nil {
-		return "", nil, false
-	}
-	relReal, err := filepath.Rel(rootReal, candReal)
-	if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
-		return "", nil, false
+	if !hasNoSymlinkComponentsInRoot(staticRoot, rel) {
+		return nil, "", nil, false
 	}
 	// On filesystems that treat different spellings as one file (case-insensitive
 	// APFS/NTFS, 8.3 short names, trailing dots), `/ADMIN/x` would open `admin/x`
 	// after Basic Auth, proxy and immutable prefixes were matched against `/ADMIN`.
 	// Serve a file only under the exact name it has on disk.
-	if rootNeedsExactNames(rootReal) && !hasExactOnDiskNames(rootAbs, relFromSlash) {
-		return "", nil, false
+	if rootNeedsExactNamesInRoot(staticRoot, rootKey) && !hasExactOnDiskNamesInRoot(staticRoot, rootKey, rel) {
+		return nil, "", nil, false
 	}
-	return candReal, fi, true
+	f, err := staticRoot.Open(rel)
+	if err != nil {
+		return nil, "", nil, false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", nil, false
+	}
+	return f, rel, fi, true
 }
 
 // checkRootlessSiteHasRoutes rejects a virtual host that has no "root" and also no
@@ -534,12 +568,16 @@ func checkRootlessSiteHasRoutes(cfg Config, rootless bool) error {
 	return errors.New("no \"root\", \"proxy\" or \"rewrite\" configured (set \"root\" to serve static files)")
 }
 
-func isRegularFileWithinRoot(rootAbs, rootReal string, cp CanonicalPath) (string, fs.FileInfo, bool) {
-	p, fi, ok := resolveWithinRoot(rootAbs, rootReal, cp)
-	if !ok || !fi.Mode().IsRegular() {
-		return "", nil, false
+func openRegularFileWithinRoot(staticRoot *os.Root, rootKey string, cp CanonicalPath) (*os.File, string, fs.FileInfo, bool) {
+	f, rel, fi, ok := openWithinRoot(staticRoot, rootKey, cp)
+	if !ok {
+		return nil, "", nil, false
 	}
-	return p, fi, true
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, "", nil, false
+	}
+	return f, rel, fi, true
 }
 
 func resolveListenAddr(addrFlag string, portFlag int) string {
@@ -590,9 +628,9 @@ func writeNotFound(w http.ResponseWriter, r *http.Request, enableCORS bool) {
 	_, _ = io.WriteString(w, "404 page not found\n")
 }
 
-func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal string, cp CanonicalPath, enableCORS, allowDotfiles bool) {
+func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.File, cp CanonicalPath, enableCORS, allowDotfiles bool) {
 	cleanPath := cp.Clean()
-	entries, err := os.ReadDir(dirReal)
+	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		writeNotFound(w, r, enableCORS)
 		return
@@ -649,15 +687,15 @@ func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal stri
 	_, _ = io.WriteString(w, "</ul></body></html>\n")
 }
 
-func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi fs.FileInfo, cacheControl string, cfg Config) {
+func serveStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root, rawFile *os.File, relPath string, fi fs.FileInfo, cacheControl string, cfg Config) {
 	h := w.Header()
 	setSecurityHeaders(h, r, cfg.EnableCORS)
-	h.Set("Content-Type", mimeForPath(filePath))
+	h.Set("Content-Type", mimeForPath(relPath))
 	if cacheControl != "" {
 		h.Set("Cache-Control", cacheControl)
 	}
 
-	compressible := cfg.EnableCompression && isCompressibleExt(filePath)
+	compressible := cfg.EnableCompression && isCompressibleExt(relPath)
 	if compressible {
 		h.Add("Vary", "Accept-Encoding")
 	}
@@ -683,32 +721,32 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 			if cand.name == "gzip" {
 				gzipAccepted = true
 			}
-			// 1. Zero-CPU pre-compressed sidecar (.br, .zst, or .gz)
-			sidecar := filePath + cand.ext
-			if scInfo, err := os.Lstat(sidecar); err == nil && scInfo.Mode().IsRegular() {
-				if scFile, err := os.Open(sidecar); err == nil {
-					defer func() { _ = scFile.Close() }()
-					h.Set("Content-Encoding", cand.name)
-					h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
-					h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
-					setNote(w, cand.name+"-sidecar")
-					outW.WriteHeader(http.StatusOK)
-					if r.Method != http.MethodHead {
-						_, _ = io.Copy(outW, scFile)
+			// 1. Zero-CPU pre-compressed sidecar (.br, .zst, or .gz) opened once via staticRoot
+			if staticRoot != nil {
+				scRel := relPath + cand.ext
+				if lfi, err := staticRoot.Lstat(scRel); err == nil && lfi.Mode().IsRegular() {
+					if scFile, err := staticRoot.Open(scRel); err == nil {
+						scInfo, stErr := scFile.Stat()
+						if stErr == nil && scInfo.Mode().IsRegular() {
+							h.Set("Content-Encoding", cand.name)
+							h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
+							h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
+							setNote(w, cand.name+"-sidecar")
+							outW.WriteHeader(http.StatusOK)
+							if r.Method != http.MethodHead {
+								_, _ = io.Copy(outW, scFile)
+							}
+							_ = scFile.Close()
+							return
+						}
+						_ = scFile.Close()
 					}
-					return
 				}
 			}
 		}
 
-		// 2. Pooled stdlib on-the-fly gzip fallback when sidecars haven't been pre-built
+		// 2. Pooled stdlib on-the-fly gzip fallback using the already-open file handle
 		if gzipAccepted && fi.Size() >= minGzipBytes {
-			rawFile, err := os.Open(filePath)
-			if err != nil {
-				writeNotFound(w, r, cfg.EnableCORS)
-				return
-			}
-			defer func() { _ = rawFile.Close() }()
 			h.Set("Content-Encoding", "gzip")
 			h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
 			setNote(w, "gzip-live")
@@ -733,12 +771,6 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 		setNote(w, "raw")
 	}
 
-	rawFile, err := os.Open(filePath)
-	if err != nil {
-		writeNotFound(w, r, cfg.EnableCORS)
-		return
-	}
-	defer func() { _ = rawFile.Close() }()
 	http.ServeContent(outW, r, fi.Name(), fi.ModTime(), rawFile)
 }
 
@@ -768,6 +800,12 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	}
 	hasStaticRoot := !rootless
 	var rootAbs, rootReal string
+	var staticRoot *os.Root
+	closeStaticRoot := func() {
+		if staticRoot != nil {
+			_ = staticRoot.Close()
+		}
+	}
 	if hasStaticRoot {
 		var err error
 		rootAbs, err = filepath.Abs(cfg.RootDir)
@@ -782,13 +820,19 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		if resolved, err := filepath.EvalSymlinks(rootAbs); err == nil {
 			rootReal = resolved
 		}
+		staticRoot, err = os.OpenRoot(rootReal)
+		if err != nil {
+			return nil, fmt.Errorf("open root directory %q: %w", rootReal, err)
+		}
 	}
 
 	if cfg.MaxBodyBytes < 0 {
+		closeStaticRoot()
 		return nil, fmt.Errorf("invalid max-body-bytes %d (must be >= 0)", cfg.MaxBodyBytes)
 	}
 	trustedNets, err := ParseTrustedProxyNets(cfg.TrustedProxies)
 	if err != nil {
+		closeStaticRoot()
 		return nil, err
 	}
 	if cfg.TrustProxy && len(trustedNets) == 0 {
@@ -802,6 +846,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		}
 		rp, pErr := ParseRoutePrefix(rawImm)
 		if pErr != nil {
+			closeStaticRoot()
 			return nil, fmt.Errorf("immutable prefix %q: %w", rawImm, pErr)
 		}
 		immutablePrefixes = append(immutablePrefixes, rp)
@@ -810,6 +855,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 
 	rewrites, err := ParseRewriteRules(cfg.RewriteSpecs)
 	if err != nil {
+		closeStaticRoot()
 		return nil, err
 	}
 
@@ -821,11 +867,13 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		up.ReadIdleTimeout = cfg.StreamReadIdleTimeout
 	})
 	if err != nil {
+		closeStaticRoot()
 		return nil, err
 	}
 
 	authGuard, err := ParseBasicAuthGuard(cfg.BasicAuthSpecs)
 	if err != nil {
+		closeStaticRoot()
 		for _, p := range pools {
 			p.Close()
 		}
@@ -839,6 +887,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	var inlineEnvScriptTag string
 	if strings.TrimSpace(cfg.EnvPrefix) != "" {
 		if _, pErr := ValidateEnvPrefixes(cfg.EnvPrefix); pErr != nil {
+			closeStaticRoot()
 			limiter.Close()
 			for _, p := range pools {
 				p.Close()
@@ -850,15 +899,21 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 			envSource = os.Environ()
 		}
 		pubEnv := CollectPublicEnv(cfg.EnvPrefix, envSource)
-		idxPath := ""
+		var rawIndexHTML []byte
+		var hasIndexHTML bool
 		if hasStaticRoot {
-			if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, rootIndexCanonicalPath); ok {
-				idxPath = fp
+			if idxFile, _, _, ok := openRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
+				if b, readErr := io.ReadAll(idxFile); readErr == nil {
+					rawIndexHTML = b
+					hasIndexHTML = true
+				}
+				_ = idxFile.Close()
 			}
 		}
 		var envErr error
-		envJSAsset, envIndexAsset, envErr = BuildRuntimeEnvBundle(idxPath, cfg.EnvGlobal, pubEnv)
+		envJSAsset, envIndexAsset, envErr = BuildRuntimeEnvBundleFromHTML(rawIndexHTML, hasIndexHTML, cfg.EnvGlobal, pubEnv)
 		if envErr != nil {
+			closeStaticRoot()
 			limiter.Close()
 			for _, p := range pools {
 				p.Close()
@@ -875,8 +930,8 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		watcher = NewFileWatcher(rootReal, cfg.WatchInterval)
 	}
 
-	serveWatchHTML := func(w http.ResponseWriter, r *http.Request, filePath string) {
-		rawBytes, readErr := os.ReadFile(filePath)
+	serveWatchHTML := func(w http.ResponseWriter, r *http.Request, htmlFile *os.File) {
+		rawBytes, readErr := io.ReadAll(htmlFile)
 		if readErr != nil {
 			writeNotFound(w, r, cfg.EnableCORS)
 			return
@@ -971,19 +1026,21 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		}
 
 		if matchesAnyRoutePrefix(cp, immutablePrefixes) {
-			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, cp); ok {
-				serveStaticFile(w, r, fp, fi, "public, max-age=31536000, immutable", cfg)
+			if f, rel, fi, ok := openRegularFileWithinRoot(staticRoot, rootReal, cp); ok {
+				defer func() { _ = f.Close() }()
+				serveStaticFile(w, r, staticRoot, f, rel, fi, "public, max-age=31536000, immutable", cfg)
 				return
 			}
 			writeNotFound(w, r, cfg.EnableCORS)
 			return
 		}
 
-		if resolvedPath, fi, ok := resolveWithinRoot(rootAbs, rootReal, cp); ok {
+		if f, rel, fi, ok := openWithinRoot(staticRoot, rootReal, cp); ok {
+			defer func() { _ = f.Close() }()
 			if fi.Mode().IsRegular() {
 				lower := strings.ToLower(cleanPath)
 				if cfg.Watch && (strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")) {
-					serveWatchHTML(w, r, resolvedPath)
+					serveWatchHTML(w, r, f)
 					return
 				}
 				cc := "public, max-age=3600"
@@ -993,7 +1050,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 				if cleanPath == "/version.json" {
 					cc = "no-store"
 				}
-				serveStaticFile(w, r, resolvedPath, fi, cc, cfg)
+				serveStaticFile(w, r, staticRoot, f, rel, fi, cc, cfg)
 				return
 			}
 			if fi.IsDir() {
@@ -1009,16 +1066,17 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 					return
 				}
 				indexCP := CanonicalPath{clean: path.Join(cleanPath, "index.html")}
-				if fp, idxFi, hasIdx := isRegularFileWithinRoot(rootAbs, rootReal, indexCP); hasIdx {
+				if idxFile, idxRel, idxFi, hasIdx := openRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
+					defer func() { _ = idxFile.Close() }()
 					if cfg.Watch {
-						serveWatchHTML(w, r, fp)
+						serveWatchHTML(w, r, idxFile)
 						return
 					}
-					serveStaticFile(w, r, fp, idxFi, "no-cache", cfg)
+					serveStaticFile(w, r, staticRoot, idxFile, idxRel, idxFi, "no-cache", cfg)
 					return
 				}
 				if cfg.DirListing {
-					renderDirectoryListing(w, r, resolvedPath, cp, cfg.EnableCORS, cfg.AllowDotfiles)
+					renderDirectoryListing(w, r, f, cp, cfg.EnableCORS, cfg.AllowDotfiles)
 					return
 				}
 			}
@@ -1026,9 +1084,10 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 
 		if cfg.SPAMode && !isNonHTMLStaticAssetPath(cp) {
 			if cfg.Watch {
-				if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, rootIndexCanonicalPath); ok {
+				if idxFile, _, _, ok := openRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
+					defer func() { _ = idxFile.Close() }()
 					setNote(w, "spa-fallback")
-					serveWatchHTML(w, r, fp)
+					serveWatchHTML(w, r, idxFile)
 					return
 				}
 			}
@@ -1037,9 +1096,10 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 				envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
 				return
 			}
-			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, rootIndexCanonicalPath); ok {
+			if idxFile, idxRel, idxFi, ok := openRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
+				defer func() { _ = idxFile.Close() }()
 				setNote(w, "spa-fallback")
-				serveStaticFile(w, r, fp, fi, "no-cache", cfg)
+				serveStaticFile(w, r, staticRoot, idxFile, idxRel, idxFi, "no-cache", cfg)
 				return
 			}
 		}
@@ -1050,10 +1110,11 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	handler := wrapAccessLogger(core, cfg.Quiet, cfg.LogFormat, cfg.TrustProxy, trustedNets)
 
 	return &ServerRuntime{
-		Handler: handler,
-		limiter: limiter,
-		pools:   pools,
-		watcher: watcher,
+		Handler:    handler,
+		limiter:    limiter,
+		pools:      pools,
+		watcher:    watcher,
+		staticRoot: staticRoot,
 	}, nil
 }
 

@@ -29,7 +29,7 @@ type dirNameSet struct {
 }
 
 var (
-	exactNameRoots sync.Map // rootReal -> bool, stored only once the probe is conclusive
+	exactNameRoots sync.Map // rootKey -> bool, stored only once the probe is conclusive
 
 	dirNameMu    sync.Mutex
 	dirNameCache = make(map[string]dirNameSet)
@@ -48,10 +48,13 @@ func swapASCIICase(s string) string {
 	return string(b)
 }
 
-// probeCaseInsensitiveDir reports whether `dir` resolves a case-swapped entry name
-// to the same file. conclusive is false when no entry with a letter could be tested.
-func probeCaseInsensitiveDir(dir string) (insensitive, conclusive bool) {
-	f, err := os.Open(dir)
+// probeCaseInsensitiveRoot reports whether `staticRoot` resolves a case-swapped
+// entry name to the same file. conclusive is false when no entry with a letter could be tested.
+func probeCaseInsensitiveRoot(staticRoot *os.Root) (insensitive, conclusive bool) {
+	if staticRoot == nil {
+		return false, false
+	}
+	f, err := staticRoot.Open(".")
 	if err != nil {
 		return false, false
 	}
@@ -62,11 +65,11 @@ func probeCaseInsensitiveDir(dir string) (insensitive, conclusive bool) {
 		if swapped == name {
 			continue
 		}
-		orig, err := os.Lstat(filepath.Join(dir, name))
+		orig, err := staticRoot.Lstat(name)
 		if err != nil {
 			continue
 		}
-		other, err := os.Lstat(filepath.Join(dir, swapped))
+		other, err := staticRoot.Lstat(swapped)
 		if err != nil {
 			return false, true
 		}
@@ -75,39 +78,43 @@ func probeCaseInsensitiveDir(dir string) (insensitive, conclusive bool) {
 	return false, false
 }
 
-// rootNeedsExactNames reports whether files under rootReal must be checked against
-// their on-disk spelling. macOS and Windows always are (their default filesystems
-// fold case, and NTFS also has short names and trailing-dot aliases); elsewhere the
-// root directory is probed, which also covers vfat, CIFS and casefold mounts.
-func rootNeedsExactNames(rootReal string) bool {
+// rootNeedsExactNamesInRoot reports whether files under staticRoot must be checked
+// against their on-disk spelling. macOS and Windows always are (their default
+// filesystems fold case, and NTFS also has short names and trailing-dot aliases);
+// elsewhere the root directory is probed, covering vfat, CIFS and casefold mounts.
+func rootNeedsExactNamesInRoot(staticRoot *os.Root, rootKey string) bool {
 	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		return true
 	}
-	if v, ok := exactNameRoots.Load(rootReal); ok {
+	if v, ok := exactNameRoots.Load(rootKey); ok {
 		return v.(bool)
 	}
-	insensitive, conclusive := probeCaseInsensitiveDir(rootReal)
+	insensitive, conclusive := probeCaseInsensitiveRoot(staticRoot)
 	if conclusive {
-		exactNameRoots.Store(rootReal, insensitive)
+		exactNameRoots.Store(rootKey, insensitive)
 	}
 	return insensitive
 }
 
-func listDirNames(dir string) (map[string]struct{}, bool) {
-	fi, err := os.Stat(dir)
+func listDirNamesInRoot(staticRoot *os.Root, rootKey, dirRel string) (map[string]struct{}, bool) {
+	if staticRoot == nil {
+		return nil, false
+	}
+	cacheKey := rootKey + "\x00" + dirRel
+	fi, err := staticRoot.Stat(dirRel)
 	if err != nil || !fi.IsDir() {
 		return nil, false
 	}
 	modNano := fi.ModTime().UnixNano()
 
 	dirNameMu.Lock()
-	cached, hit := dirNameCache[dir]
+	cached, hit := dirNameCache[cacheKey]
 	dirNameMu.Unlock()
 	if hit && cached.modNano == modNano {
 		return cached.names, true
 	}
 
-	f, err := os.Open(dir)
+	f, err := staticRoot.Open(dirRel)
 	if err != nil {
 		return nil, false
 	}
@@ -126,29 +133,56 @@ func listDirNames(dir string) (map[string]struct{}, bool) {
 		if len(dirNameCache) >= maxDirNameCacheEntries {
 			clear(dirNameCache)
 		}
-		dirNameCache[dir] = dirNameSet{modNano: modNano, names: names}
+		dirNameCache[cacheKey] = dirNameSet{modNano: modNano, names: names}
 		dirNameMu.Unlock()
 	}
 	return names, true
 }
 
-// hasExactOnDiskNames reports whether every component of rel (a cleaned,
-// OS-separated path relative to rootAbs) appears under exactly that name in its
+// hasExactOnDiskNamesInRoot reports whether every component of rel (a `/`-separated
+// path relative to staticRoot, or ".") appears under exactly that name in its
 // parent directory. It fails closed when a directory cannot be listed.
-func hasExactOnDiskNames(rootAbs, rel string) bool {
-	dir := rootAbs
-	for _, comp := range strings.Split(rel, string(filepath.Separator)) {
-		if comp == "" {
+func hasExactOnDiskNamesInRoot(staticRoot *os.Root, rootKey, rel string) bool {
+	if rel == "" || rel == "." {
+		return true
+	}
+	dirRel := "."
+	for _, comp := range strings.Split(rel, "/") {
+		if comp == "" || comp == "." {
 			continue
 		}
-		names, ok := listDirNames(dir)
+		names, ok := listDirNamesInRoot(staticRoot, rootKey, dirRel)
 		if !ok {
 			return false
 		}
 		if _, exact := names[comp]; !exact {
 			return false
 		}
-		dir = filepath.Join(dir, comp)
+		if dirRel == "." {
+			dirRel = comp
+		} else {
+			dirRel = dirRel + "/" + comp
+		}
 	}
 	return true
+}
+
+// probeCaseInsensitiveDir opens `dir` via `os.OpenRoot` and delegates to `probeCaseInsensitiveRoot`.
+func probeCaseInsensitiveDir(dir string) (insensitive, conclusive bool) {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = r.Close() }()
+	return probeCaseInsensitiveRoot(r)
+}
+
+// hasExactOnDiskNames opens `rootAbs` via `os.OpenRoot` and delegates to `hasExactOnDiskNamesInRoot`.
+func hasExactOnDiskNames(rootAbs, rel string) bool {
+	r, err := os.OpenRoot(rootAbs)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = r.Close() }()
+	return hasExactOnDiskNamesInRoot(r, rootAbs, filepath.ToSlash(rel))
 }
