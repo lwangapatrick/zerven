@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"flag"
 	"io"
@@ -285,7 +286,7 @@ func TestV200Observation3ClientIdentityMultiXFFAndDefault10MiBCap(t *testing.T) 
 		t.Fatalf("multi-header XFF rotation bypassed RateLimiter! code=%d, want 429", rec2.Code)
 	}
 
-	// 3. Default 10 MiB proxy body cap rejects an 11 MiB Content-Length POST without explicit -max-body-bytes!
+	// 4. Default 10 MiB proxy body cap rejects an 11 MiB Content-Length POST without explicit -max-body-bytes!
 	req11MB := httptest.NewRequest(http.MethodPost, "http://example.com/api/upload", strings.NewReader("stub"))
 	req11MB.RemoteAddr = "198.51.100.99:50000"
 	req11MB.ContentLength = 11 << 20
@@ -293,6 +294,68 @@ func TestV200Observation3ClientIdentityMultiXFFAndDefault10MiBCap(t *testing.T) 
 	rt.Handler.ServeHTTP(rec11MB, req11MB)
 	if rec11MB.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("default 10 MiB body cap did not reject 11 MiB POST: got %d, want 413", rec11MB.Code)
+	}
+
+	// 5. `least-conn` strategy MUST break equal-load (`inflight == 0`) ties fairly across all healthy backends (matching NGINX `least_conn`!).
+	b1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "n1") }))
+	defer b1.Close()
+	b2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "n2") }))
+	defer b2.Close()
+
+	rtLC, err := NewServerRuntime(Config{
+		RootDir:    root,
+		Quiet:      true,
+		LBStrategy: "least-conn",
+		ProxyRules: []string{"/lc/=" + b1.URL + "," + b2.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtLC.Close()
+
+	lcCounts := map[string]int{}
+	for i := 0; i < 4; i++ {
+		recLC := httptest.NewRecorder()
+		rtLC.Handler.ServeHTTP(recLC, httptest.NewRequest(http.MethodGet, "http://example.com/lc/ping", nil))
+		lcCounts[recLC.Body.String()]++
+	}
+	if lcCounts["n1"] != 2 || lcCounts["n2"] != 2 {
+		t.Fatalf("least-conn pinned equal-load sequential traffic instead of rotating ties: %v", lcCounts)
+	}
+
+	// 6. Real TLS HTTP/2 (`h2`) passive dial failover: over HTTP/2, Go's server sets `r.Body` to
+	// `*http.http2requestBody` (not `http.NoBody`) even on a bodyless GET (`ContentLength == 0`).
+	rtH2, err := NewServerRuntime(Config{
+		RootDir:    root,
+		Quiet:      true,
+		LBStrategy: "least-conn",
+		ProxyRules: []string{"/h2-failover/=" + "http://127.0.0.1:1," + b2.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtH2.Close()
+
+	h2Srv := httptest.NewUnstartedServer(rtH2.Handler)
+	h2Srv.EnableHTTP2 = true
+	h2Srv.StartTLS()
+	defer h2Srv.Close()
+
+	h2Client := h2Srv.Client()
+	if tr, ok := h2Client.Transport.(*http.Transport); ok {
+		tr.ForceAttemptHTTP2 = true
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		}
+	}
+	h2Resp, err := h2Client.Get(h2Srv.URL + "/h2-failover/ping")
+	if err != nil {
+		t.Fatalf("HTTP/2 GET failed: %v", err)
+	}
+	h2Body, _ := io.ReadAll(h2Resp.Body)
+	_ = h2Resp.Body.Close()
+	if h2Resp.ProtoMajor != 2 || h2Resp.StatusCode != http.StatusOK || string(h2Body) != "n2" {
+		t.Fatalf("HTTP/2 passive failover failed: proto=%s status=%d body=%q", h2Resp.Proto, h2Resp.StatusCode, string(h2Body))
 	}
 }
 

@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	version           = "2.0.0"
+	version           = "2.0.1"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
