@@ -14,8 +14,6 @@ import (
 	"strings"
 )
 
-const maxInternalRewriteHops = 8
-
 // CanonicalPath is a sealed, parse-once representation of a validated HTTP URL path.
 // Downstream subsystems (BasicAuthGuard, RateLimiter, RewriteRules, UpstreamPool,
 // and static filesystem resolution) accept CanonicalPath rather than raw strings,
@@ -497,13 +495,9 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 
 	initialCP := cp
 
-	// 3. Bounded RE2 rewrite / redirect evaluation on canonical WirePath
+	// 3. Single-pass RE2 rewrite / redirect evaluation on canonical WirePath
 	if len(g.Rewrites) > 0 {
-		for hop := 0; hop < maxInternalRewriteHops; hop++ {
-			target, code, ruleTarget, matched := EvaluateRewritesWithRule(cp.WirePath(), g.Rewrites)
-			if !matched {
-				break
-			}
+		if target, code, ruleTarget, matched := EvaluateRewritesWithRule(cp.WirePath(), g.Rewrites); matched {
 			if code != 0 {
 				pathOnlyForLog, _, _ := splitInternalRewriteTarget(target)
 				if !isSafeRedirectTarget(target, ruleTarget) {
@@ -542,7 +536,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 				}
 			}
 
-			// Re-verify Basic Auth on every rewritten hop so public URLs can never rewrite into protected scopes unchecked.
+			// Re-verify Basic Auth on the rewritten destination so public URLs can never rewrite into protected scopes unchecked.
 			if g.AuthGuard != nil {
 				ok, matchedScope := g.AuthGuard.AuthorizeCanonical(r, nextCP)
 				if !ok {
@@ -553,14 +547,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 					consumedAuth = true
 				}
 			}
-
-			samePath := nextCP.WirePath() == cp.WirePath()
 			cp = nextCP
-			if samePath {
-				break
-			}
-			// Internal rewrite only runs a single pass over the rule table (matching v1.x behavior without unbounded loops).
-			break
 		}
 	}
 
