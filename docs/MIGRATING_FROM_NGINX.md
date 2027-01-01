@@ -102,9 +102,9 @@ server {
 
 ---
 
-## 2. Linux VM Deployment, Certbot Keys & `SIGHUP` Reload (`systemd`)
+## 2. Linux VM Deployment, Certbot Keys & `SIGHUP` Reload (`systemd >= 247`)
 
-Certbot creates `/etc/letsencrypt/live/<domain>/privkey.pem` as `0600 root:root` inside `0700` directories. When you generate a `systemd` unit with `zerven service -config /etc/zerven/zerven.json`, `zerven` automatically emits `systemd` **`LoadCredential=`** directives for every configured `tls-cert` and `tls-key` so PID 1 securely hands the PEM credentials to the unprivileged `DynamicUser=yes` service in RAM without running `zerven` as `root` or weakening `/etc/letsencrypt` permissions:
+Certbot creates `/etc/letsencrypt/live/<domain>/privkey.pem` as `0600 root:root` inside `0700` directories. When you generate a `systemd` unit with `zerven service -config /etc/zerven/zerven.json`, `zerven` automatically emits `systemd` **`LoadCredential=`** directives (requires **`systemd >= 247`** — Ubuntu 22.04+, Debian 11+, RHEL 9+) for every configured `tls-cert` and `tls-key` so PID 1 securely hands the PEM credentials to the unprivileged `DynamicUser=yes` service in RAM without running `zerven` as `root` or weakening `/etc/letsencrypt` permissions. Ensure `/etc/zerven/zerven.json` itself is `0644` (`root:root`) and stores only PBKDF2-hashed `"basic-auth"` entries:
 
 ```bash
 # 1. Pre-flight check your configuration (use sudo when validating root-owned Certbot keys)
@@ -115,7 +115,8 @@ sudo zerven service -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd
 sudo systemctl daemon-reload
 sudo systemctl enable --now zerven
 
-# 3. Reload routes / virtual hosts via SIGHUP (in-flight requests drain before old workers close)
+# 3. Reload routes / virtual hosts via SIGHUP (retiring runtime drains in-flight requests for up to 30s;
+#    switching between plain HTTP and HTTPS requires 'systemctl restart zerven' to recreate the listener)
 sudo zerven validate -config /etc/zerven/zerven.json && sudo systemctl reload zerven
 
 # 4. Certbot renewal hook when using systemd LoadCredential= (so PID 1 refreshes credentials):

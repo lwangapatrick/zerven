@@ -182,7 +182,7 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		targetURL := u
 		node := &upstreamNode{
 			target: targetURL,
-			label:  targetURL.String(),
+			label:  targetURL.Redacted(),
 		}
 		node.alive.Store(true)
 
@@ -200,8 +200,19 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			origReqPath := req.URL.Path
 
 			if !peerTrusted {
-				// Prevent untrusted direct clients from spoofing upstream X-Forwarded-For chains.
-				req.Header.Del("X-Forwarded-For")
+				// Prevent untrusted direct clients from smuggling spoofed identity or URL-override headers upstream.
+				for _, hdr := range []string{
+					"X-Forwarded-For",
+					"Forwarded",
+					"X-Real-IP",
+					"CF-Connecting-IP",
+					"True-Client-IP",
+					"X-Client-IP",
+					"X-Original-URL",
+					"X-Rewrite-URL",
+				} {
+					req.Header.Del(hdr)
+				}
 			}
 
 			origDirector(req)
@@ -298,7 +309,7 @@ func (p *UpstreamPool) healthLoop() {
 			return
 		case <-ticker.C:
 			for _, n := range p.nodes {
-				probeURL := strings.TrimRight(n.label, "/") + "/" + strings.TrimLeft(p.HealthPath, "/")
+				probeURL := strings.TrimRight(n.target.String(), "/") + "/" + strings.TrimLeft(p.HealthPath, "/")
 				resp, err := client.Get(probeURL)
 				if err == nil {
 					_ = resp.Body.Close()
@@ -367,8 +378,9 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetReadDeadline(time.Time{})
 	}
 
-	// Safe passive failover applies strictly to bodyless idempotent requests before any response byte is written.
-	idempotent := (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !upgrade && (r.ContentLength <= 0)
+	// Safe passive failover applies strictly to bodyless idempotent requests (excluding chunked/unknown-length bodies) before any response byte is written.
+	bodyless := r.ContentLength == 0 && (r.Body == nil || r.Body == http.NoBody) && len(r.TransferEncoding) == 0
+	idempotent := (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !upgrade && bodyless
 	maxAttempts := 1
 	if idempotent && len(p.nodes) > 1 {
 		maxAttempts = len(p.nodes)
@@ -396,7 +408,9 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			dialFailed := false
 			rst := &responseStartedTracker{ResponseWriter: w}
 			ctx := context.WithValue(r.Context(), retrySignalKey{}, &dialFailed)
-			node.proxy.ServeHTTP(rst, r.WithContext(ctx))
+			// Clone `r` so `ReverseProxy.Director` mutations on a failed dial attempt never corrupt retry attempts.
+			reqAttempt := r.Clone(ctx)
+			node.proxy.ServeHTTP(rst, reqAttempt)
 			node.inflight.Add(-1)
 			if dialFailed && !rst.started {
 				continue
@@ -406,7 +420,7 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		setNote(w, "lb->"+node.label)
-		node.proxy.ServeHTTP(w, r)
+		node.proxy.ServeHTTP(w, r.Clone(r.Context()))
 		node.inflight.Add(-1)
 		return
 	}

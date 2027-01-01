@@ -2,7 +2,9 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -10,11 +12,15 @@ import (
 // ReloadableRuntime wraps an active `*ServerRuntime` (and optional `*MultiCertSelector`)
 // behind lock-free `atomic.Pointer`s so `SIGHUP` (`systemctl reload zerven`) swaps
 // routes, virtual hosts, rate limiters, and TLS certificates while draining
-// in-flight requests on the retiring runtime before closing its background resources.
+// in-flight requests on the retiring runtime. Listener mode switches (plain HTTP <->
+// HTTPS) are explicitly rejected on SIGHUP so a reload never silently half-applies.
 type ReloadableRuntime struct {
-	activeRT   atomic.Pointer[ServerRuntime]
-	activeCert atomic.Pointer[MultiCertSelector]
-	tlsCheck   time.Duration
+	activeRT             atomic.Pointer[ServerRuntime]
+	activeCert           atomic.Pointer[MultiCertSelector]
+	tlsCheck             time.Duration
+	tlsListenerActive    bool
+	ephemeralHTTPSActive bool
+	reloadMu             sync.Mutex
 }
 
 func NewReloadableRuntime(cfg Config, tlsCheckInterval time.Duration) (*ReloadableRuntime, *MultiCertSelector, error) {
@@ -27,7 +33,11 @@ func NewReloadableRuntime(cfg Config, tlsCheckInterval time.Duration) (*Reloadab
 		rt.Close()
 		return nil, nil, err
 	}
-	rr := &ReloadableRuntime{tlsCheck: tlsCheckInterval}
+	rr := &ReloadableRuntime{
+		tlsCheck:             tlsCheckInterval,
+		tlsListenerActive:    sel != nil,
+		ephemeralHTTPSActive: sel == nil && cfg.HTTPS,
+	}
 	rr.activeRT.Store(rt)
 	if sel != nil {
 		rr.activeCert.Store(sel)
@@ -48,10 +58,19 @@ func ValidateConfig(cfg Config) error {
 }
 
 func (rr *ReloadableRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if rt := rr.activeRT.Load(); rt != nil {
-		rt.inflight.Add(1)
-		defer rt.inflight.Add(-1)
+	for {
+		rt := rr.activeRT.Load()
+		if rt == nil {
+			http.Error(w, "service shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		if !rt.tryAcquireRequest() {
+			// Retiring runtime just closed while loading pointer; retry with newly swapped runtime.
+			continue
+		}
+		defer rt.releaseRequest()
 		rt.Handler.ServeHTTP(w, r)
+		return
 	}
 }
 
@@ -61,10 +80,13 @@ func (rr *ReloadableRuntime) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Ce
 }
 
 // Reload validates and constructs a fresh runtime + TLS selector from `nextCfg`
-// before atomically swapping it in. If validation fails, the existing active
-// runtime continues serving traffic uninterrupted. In-flight requests on the
-// previous runtime drain cleanly before its background tickers/idle pools close.
+// before atomically swapping it in. If validation fails — or if `nextCfg` attempts
+// to switch the listener between plain HTTP and HTTPS — the reload is rejected
+// with an error and the active runtime continues serving uninterrupted.
 func (rr *ReloadableRuntime) Reload(nextCfg Config) error {
+	rr.reloadMu.Lock()
+	defer rr.reloadMu.Unlock()
+
 	nextRT, err := NewServerRuntime(nextCfg)
 	if err != nil {
 		return err
@@ -74,6 +96,15 @@ func (rr *ReloadableRuntime) Reload(nextCfg Config) error {
 		nextRT.Close()
 		return err
 	}
+
+	nextTLSListener := nextSel != nil
+	nextEphemeral := nextSel == nil && nextCfg.HTTPS
+
+	if nextTLSListener != rr.tlsListenerActive || nextEphemeral != rr.ephemeralHTTPSActive {
+		nextRT.Close()
+		return errors.New("cannot switch listener TLS mode (HTTP <-> HTTPS) via SIGHUP reload; restart the process to recreate the listener")
+	}
+
 	rr.activeCert.Store(nextSel)
 	oldRT := rr.activeRT.Swap(nextRT)
 	if oldRT != nil {
@@ -83,11 +114,7 @@ func (rr *ReloadableRuntime) Reload(nextCfg Config) error {
 }
 
 func drainAndCloseRuntime(rt *ServerRuntime, maxWait time.Duration) {
-	deadline := time.Now().Add(maxWait)
-	for rt.inflight.Load() > 0 && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	rt.Close()
+	rt.waitAndClose(maxWait)
 }
 
 func (rr *ReloadableRuntime) Close() {

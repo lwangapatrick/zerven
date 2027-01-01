@@ -18,10 +18,13 @@ import (
 
 const (
 	pbkdf2Iterations    = 600_000
+	minPBKDF2VerifyIter = 100_000
+	maxPBKDF2VerifyIter = 2_000_000
 	pbkdf2KeyLen        = 32
 	pbkdf2Prefix        = "$pbkdf2-sha256$"
 	authCacheMaxEntries = 1024
 	authCacheTTL        = 5 * time.Minute
+	authVerifyWaitLimit = 2 * time.Second
 )
 
 // pbkdf2SHA256 implements RFC 2898 / RFC 8018 PBKDF2-HMAC-SHA256 in 100% pure Go
@@ -200,8 +203,8 @@ func parseOneBasicCredential(spec string) (basicAuthCredential, error) {
 			return basicAuthCredential{}, errors.New("malformed $pbkdf2-sha256$<iter>$<saltHex>$<dkHex> hash")
 		}
 		var iter int
-		if _, err := fmt.Sscanf(parts[0], "%d", &iter); err != nil || iter < 1000 || iter > 10_000_000 {
-			return basicAuthCredential{}, errors.New("pbkdf2 iteration count must be between 1000 and 10000000")
+		if _, err := fmt.Sscanf(parts[0], "%d", &iter); err != nil || iter < minPBKDF2VerifyIter || iter > maxPBKDF2VerifyIter {
+			return basicAuthCredential{}, fmt.Errorf("pbkdf2 iteration count must be between %d and %d", minPBKDF2VerifyIter, maxPBKDF2VerifyIter)
 		}
 		salt, err := hex.DecodeString(parts[1])
 		if err != nil || len(salt) < 8 {
@@ -250,15 +253,27 @@ func scopeMatchesPath(prefix, reqPath string) bool {
 	return reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/")
 }
 
-// Authorize returns `true` when `r` is authorized (or when `r.URL.Path` is outside
-// all configured auth scopes). `/healthz` is always exempted for container/VM probes.
+// Authorize returns `true` when `r` is authorized for `r.URL.Path`.
 func (g *BasicAuthGuard) Authorize(r *http.Request) bool {
-	if g == nil || r.URL.Path == "/healthz" {
+	if r == nil {
+		return false
+	}
+	return g.AuthorizePath(r, r.URL.Path)
+}
+
+// AuthorizePath verifies `r`'s Basic Auth header against `checkPath` (used both
+// before URL rewrites and again against the post-rewrite destination path so a
+// public URL or `/healthz` rule can never rewrite into a protected scope unchecked).
+func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
+	if g == nil {
 		return true
+	}
+	if checkPath == "" {
+		checkPath = "/"
 	}
 	var matched *basicAuthScope
 	for i := range g.scopes {
-		if scopeMatchesPath(g.scopes[i].prefix, r.URL.Path) {
+		if scopeMatchesPath(g.scopes[i].prefix, checkPath) {
 			matched = &g.scopes[i]
 			break
 		}
@@ -286,10 +301,14 @@ func (g *BasicAuthGuard) Authorize(r *http.Request) bool {
 		return false
 	}
 
-	// Gate concurrent uncached PBKDF2 evaluations to prevent CPU amplification attacks.
+	// Gate concurrent uncached PBKDF2 evaluations with a bounded wait so excess unauthenticated bursts fail closed.
+	waitTimer := time.NewTimer(authVerifyWaitLimit)
+	defer waitTimer.Stop()
 	select {
 	case g.verifySem <- struct{}{}:
 		defer func() { <-g.verifySem }()
+	case <-waitTimer.C:
+		return false
 	case <-r.Context().Done():
 		return false
 	}

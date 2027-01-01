@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -30,9 +31,16 @@ func ParseTrustedProxyNets(specs []string) ([]*net.IPNet, error) {
 				continue
 			}
 			if strings.Contains(s, "/") {
-				_, ipNet, err := net.ParseCIDR(s)
+				origIP, ipNet, err := net.ParseCIDR(s)
 				if err != nil {
 					return nil, fmt.Errorf("invalid trusted-proxies CIDR %q: %w", s, err)
+				}
+				if origIP != nil && !origIP.Equal(ipNet.IP) {
+					log.Printf("security notice: trusted-proxies CIDR %q has non-zero host bits; masked to network %q", s, ipNet.String())
+				}
+				ones, _ := ipNet.Mask.Size()
+				if ones == 0 {
+					log.Printf("security warning: trusted-proxies includes %q (matches all peers); X-Forwarded-* headers can be spoofed if zerven is directly internet-reachable", ipNet.String())
 				}
 				nets = append(nets, ipNet)
 				continue
@@ -155,20 +163,28 @@ func (rl *RateLimiter) clientIP(r *http.Request) string {
 						continue
 					}
 					if !isTrustedProxyPeer(hop, false, rl.trustedNets) {
-						return hop
+						if ip := net.ParseIP(hop); ip != nil {
+							return ip.String()
+						}
 					}
 				}
 			}
 			first := strings.TrimSpace(parts[0])
-			if first != "" {
-				return first
+			if ip := net.ParseIP(first); ip != nil {
+				return ip.String()
 			}
 		}
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			return xri
+			if ip := net.ParseIP(xri); ip != nil {
+				return ip.String()
+			}
 		}
 	}
-	return peerHostFromRemoteAddr(r.RemoteAddr)
+	peer := peerHostFromRemoteAddr(r.RemoteAddr)
+	if ip := net.ParseIP(peer); ip != nil {
+		return ip.String()
+	}
+	return peer
 }
 
 // Allow consumes 1 token for the caller IP, returning (allowed, remainingTokens, retryAfterSeconds).
