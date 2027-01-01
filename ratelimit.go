@@ -13,6 +13,27 @@ import (
 
 const maxRateLimitBuckets = 65536
 
+var ipv6Slash64Mask = net.CIDRMask(64, 128)
+
+// normalizeRateLimitIPKey keys IPv4 clients by their exact address (including
+// IPv4-mapped IPv6 spellings such as `::ffff:203.0.113.42`) and IPv6 clients by
+// their `/64` subnet prefix so rotating SLAAC / privacy-extension interface IDs
+// within one `/64` allocation cannot multiply rate-limit quotas or evict buckets.
+func normalizeRateLimitIPKey(rawIP string) string {
+	s := strings.TrimSpace(rawIP)
+	if s == "" || !strings.Contains(s, ":") {
+		return s
+	}
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return s
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(ipv6Slash64Mask).String()
+}
+
 type ipBucket struct {
 	tokens   float64
 	lastSeen time.Time
@@ -163,18 +184,20 @@ func (rl *RateLimiter) Allow(r *http.Request) (bool, int, int) {
 	return rl.AllowIP(id.ClientIP)
 }
 
-// AllowIP consumes 1 token for the canonical caller IP resolved by IngressGate,
-// returning (allowed, remainingTokens, retryAfterSeconds).
+// AllowIP consumes 1 token for the canonical caller IP resolved by IngressGate
+// (bucketing IPv6 addresses by their `/64` prefix), returning (allowed, remainingTokens, retryAfterSeconds).
+// Note: one global mutex guards bucket updates and linear stale-bucket eviction at capacity (`65,536`).
 func (rl *RateLimiter) AllowIP(ip string) (bool, int, int) {
 	if rl == nil {
 		return true, 0, 0
 	}
+	key := normalizeRateLimitIPKey(ip)
 	now := time.Now()
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	b, exists := rl.buckets[ip]
+	b, exists := rl.buckets[key]
 	if !exists {
 		if len(rl.buckets) >= maxRateLimitBuckets {
 			var oldestKey string
@@ -200,7 +223,7 @@ func (rl *RateLimiter) AllowIP(ip string) (bool, int, int) {
 			tokens:   rl.burst - 1,
 			lastSeen: now,
 		}
-		rl.buckets[ip] = b
+		rl.buckets[key] = b
 		return true, int(math.Floor(b.tokens)), 0
 	}
 
