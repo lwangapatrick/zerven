@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -292,5 +295,82 @@ func TestRewriteIntoDifferentialSpellingStillRequiresAuth(t *testing.T) {
 	}
 	if rec := serveOnce(t, h, "", "/go/users", nil); rec.Code != http.StatusUnauthorized || hits != 0 {
 		t.Fatalf("rewrite into a respelled protected route: want 401 and 0 upstream hits, got %d and %d", rec.Code, hits)
+	}
+}
+
+func TestAccessLogRejectsNewlineForgeryAndIncludesClientHostAndUser(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+
+	root := t.TempDir()
+	writeTestFile(t, root, "admin/secret.txt", "secret")
+	cred, err := HashBasicAuthPassword("ops", "log-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Text access log: %0a in URL path must NEVER inject a forged second log line!
+	rtText, err := NewServerRuntime(Config{
+		RootDir:        root,
+		LogFormat:      "text",
+		TrustedProxies: []string{"10.0.0.0/8"},
+		BasicAuthSpecs: []string{"/admin/=" + cred},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtText.Close()
+
+	out.Reset()
+	forgedReq := httptest.NewRequest(http.MethodGet, "http://app.example.com/x%0aFORGED-LINE%20GET%20200%20/admin/secret.txt?token=SECRET_Q", nil)
+	forgedReq.RemoteAddr = "10.0.0.5:4321"
+	forgedReq.Header.Set("X-Forwarded-For", "198.51.100.77")
+	recForged := httptest.NewRecorder()
+	rtText.Handler.ServeHTTP(recForged, forgedReq)
+	if recForged.Code != http.StatusBadRequest {
+		t.Fatalf("forged control-char path = %d, want 400", recForged.Code)
+	}
+	if lines := bytes.Count(out.Bytes(), []byte("\n")); lines != 1 {
+		t.Fatalf("text access log emitted %d lines on %%0a injection, want 1:\n%s", lines, out.String())
+	}
+	if !strings.Contains(out.String(), `\nFORGED-LINE`) || !strings.Contains(out.String(), "client=198.51.100.77") || !strings.Contains(out.String(), "host=app.example.com") {
+		t.Fatalf("unexpected escaped text access log: %q", out.String())
+	}
+	if strings.Contains(out.String(), "SECRET_Q") {
+		t.Fatalf("query string leaked into text access log: %q", out.String())
+	}
+
+	// 2. JSON access log: includes client_ip, host, and authenticated user while omitting query string.
+	rtJSON, err := NewServerRuntime(Config{
+		RootDir:        root,
+		LogFormat:      "json",
+		TrustedProxies: []string{"10.0.0.0/8"},
+		BasicAuthSpecs: []string{"/admin/=" + cred},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtJSON.Close()
+
+	out.Reset()
+	authReq := httptest.NewRequest(http.MethodGet, "http://app.example.com/admin/secret.txt?api_key=NEVER_LOG", nil)
+	authReq.RemoteAddr = "10.0.0.5:4321"
+	authReq.Header.Set("X-Forwarded-For", "203.0.113.55")
+	authReq.SetBasicAuth("ops", "log-pw")
+	recAuth := httptest.NewRecorder()
+	rtJSON.Handler.ServeHTTP(recAuth, authReq)
+	if recAuth.Code != http.StatusOK {
+		t.Fatalf("authenticated GET = %d, want 200", recAuth.Code)
+	}
+	if bytes.Count(out.Bytes(), []byte("\n")) != 1 || strings.Contains(out.String(), "NEVER_LOG") {
+		t.Fatalf("unexpected JSON log lines or query leak: %q", out.String())
+	}
+	var entry accessLogEntry
+	if err := json.Unmarshal(out.Bytes(), &entry); err != nil {
+		t.Fatalf("unmarshal JSON access log: %v (%q)", err, out.String())
+	}
+	if entry.ClientIP != "203.0.113.55" || entry.Host != "app.example.com" || entry.User != "ops" || entry.Status != http.StatusOK {
+		t.Fatalf("unexpected JSON accessLogEntry: %+v", entry)
 	}
 }

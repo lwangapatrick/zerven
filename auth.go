@@ -124,7 +124,12 @@ type BasicAuthGuard struct {
 	verifySem       chan struct{}
 
 	mu    sync.RWMutex
-	cache map[[32]byte]int64 // key = sha256(prefix + "\x00" + authHeader) -> expiryUnixNano
+	cache map[[32]byte]cachedAuthSuccess // key = sha256(prefix + "\x00" + authHeader)
+}
+
+type cachedAuthSuccess struct {
+	expiryNano int64
+	user       string
 }
 
 // HasLegacySHA256 reports whether any configured credential still uses unsalted `sha256:`.
@@ -202,7 +207,7 @@ func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 		hasLegacySHA256: hasLegacySHA,
 		queueSem:        make(chan struct{}, authVerifyMaxQueue),
 		verifySem:       make(chan struct{}, 4),
-		cache:           make(map[[32]byte]int64),
+		cache:           make(map[[32]byte]cachedAuthSuccess),
 	}, nil
 }
 
@@ -290,11 +295,18 @@ func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 // header before forwarding upstream (while leaving `Authorization: Bearer ...` intact on
 // unguarded API routes).
 func (g *BasicAuthGuard) AuthorizeCanonical(r *http.Request, cp CanonicalPath) (authorized bool, matchedScope bool) {
+	ok, matched, _ := g.AuthorizeCanonicalUser(r, cp)
+	return ok, matched
+}
+
+// AuthorizeCanonicalUser verifies `r`'s Basic Auth header against canonical path `cp`,
+// returning `(authorized, matchedScope, authenticatedUsername)`.
+func (g *BasicAuthGuard) AuthorizeCanonicalUser(r *http.Request, cp CanonicalPath) (authorized bool, matchedScope bool, authedUser string) {
 	if g == nil {
-		return true, false
+		return true, false, ""
 	}
 	if r == nil {
-		return false, true
+		return false, true, ""
 	}
 	// A scope also matches when the path only differs from it by spellings that a
 	// proxied backend or filesystem may treat as equal (`;params`, `..;`, letter case),
@@ -308,26 +320,26 @@ func (g *BasicAuthGuard) AuthorizeCanonical(r *http.Request, cp CanonicalPath) (
 		}
 	}
 	if matched == nil {
-		return true, false
+		return true, false, ""
 	}
 
 	authHdr := r.Header.Get("Authorization")
 	if authHdr == "" {
-		return false, true
+		return false, true, ""
 	}
 
 	cacheKey := sha256.Sum256([]byte(matched.prefix.Clean() + "\x00" + authHdr))
 	nowNano := time.Now().UnixNano()
 	g.mu.RLock()
-	expNano, hit := g.cache[cacheKey]
+	entry, hit := g.cache[cacheKey]
 	g.mu.RUnlock()
-	if hit && nowNano < expNano {
-		return true, true
+	if hit && nowNano < entry.expiryNano {
+		return true, true, entry.user
 	}
 
 	user, pass, ok := r.BasicAuth()
 	if !ok {
-		return false, true
+		return false, true, ""
 	}
 
 	// Hard cap on queued uncached verifications so credential-stuffing floods fail closed immediately without unbounded goroutine buildup.
@@ -335,7 +347,7 @@ func (g *BasicAuthGuard) AuthorizeCanonical(r *http.Request, cp CanonicalPath) (
 	case g.queueSem <- struct{}{}:
 		defer func() { <-g.queueSem }()
 	default:
-		return false, true
+		return false, true, ""
 	}
 
 	// Gate concurrent uncached PBKDF2 evaluations and re-check cache once acquired so parallel browser asset loads share the first verification.
@@ -345,36 +357,41 @@ func (g *BasicAuthGuard) AuthorizeCanonical(r *http.Request, cp CanonicalPath) (
 	case g.verifySem <- struct{}{}:
 		defer func() { <-g.verifySem }()
 	case <-waitTimer.C:
-		return false, true
+		return false, true, ""
 	case <-r.Context().Done():
-		return false, true
+		return false, true, ""
 	}
 
 	nowNano = time.Now().UnixNano()
 	g.mu.RLock()
-	expNano, hit = g.cache[cacheKey]
+	entry, hit = g.cache[cacheKey]
 	g.mu.RUnlock()
-	if hit && nowNano < expNano {
-		return true, true
+	if hit && nowNano < entry.expiryNano {
+		return true, true, entry.user
 	}
 
 	valid := false
+	matchedUser := ""
 	for _, cred := range matched.creds {
 		if cred.verify(user, pass) {
 			valid = true
+			matchedUser = cred.user
 		}
 	}
 	if !valid {
-		return false, true
+		return false, true, ""
 	}
 
 	g.mu.Lock()
 	if len(g.cache) >= authCacheMaxEntries {
 		clear(g.cache)
 	}
-	g.cache[cacheKey] = nowNano + int64(authCacheTTL)
+	g.cache[cacheKey] = cachedAuthSuccess{
+		expiryNano: nowNano + int64(authCacheTTL),
+		user:       matchedUser,
+	}
 	g.mu.Unlock()
-	return true, true
+	return true, true, matchedUser
 }
 
 func writeBasicAuthChallenge(w http.ResponseWriter, r *http.Request, enableCORS bool) {

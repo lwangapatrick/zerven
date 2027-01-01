@@ -220,9 +220,12 @@ func (sr *ServerRuntime) closeResources() {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
-	note   string
+	status   int
+	bytes    int64
+	note     string
+	clientIP string
+	host     string
+	user     string
 }
 
 type accessLogEntry struct {
@@ -232,6 +235,9 @@ type accessLogEntry struct {
 	Status     int       `json:"status"`
 	Bytes      int64     `json:"bytes"`
 	DurationUS int64     `json:"duration_us"`
+	ClientIP   string    `json:"client_ip"`
+	Host       string    `json:"host"`
+	User       string    `json:"user,omitempty"`
 	Note       string    `json:"note"`
 }
 
@@ -280,7 +286,58 @@ func setNote(w http.ResponseWriter, note string) {
 	}
 }
 
-func wrapAccessLogger(inner http.Handler, quiet bool, logFormat string) http.Handler {
+func setAccessIdentity(w http.ResponseWriter, clientIP, host, user string) {
+	if sr, ok := w.(*statusRecorder); ok {
+		if clientIP != "" {
+			sr.clientIP = clientIP
+		}
+		if host != "" {
+			sr.host = host
+		}
+		if user != "" {
+			sr.user = user
+		}
+	}
+}
+
+// sanitizeTextLogField escapes control bytes (< 0x20 and 0x7f), backslashes, and
+// whitespace in text-mode log tokens so untrusted URLs, Host headers, or usernames
+// can never forge extra log lines or inject terminal escape sequences.
+func sanitizeTextLogField(s string) string {
+	clean := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == '\\' {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\\':
+			sb.WriteString(`\\`)
+		case c == '\n':
+			sb.WriteString(`\n`)
+		case c == '\r':
+			sb.WriteString(`\r`)
+		case c == '\t':
+			sb.WriteString(`\t`)
+		case c < 0x20 || c >= 0x7f:
+			_, _ = fmt.Fprintf(&sb, `\x%02x`, c)
+		default:
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
+}
+
+func wrapAccessLogger(inner http.Handler, quiet bool, logFormat string, trustProxy bool, trustedNets []*net.IPNet) http.Handler {
 	if quiet {
 		return inner
 	}
@@ -292,7 +349,12 @@ func wrapAccessLogger(inner http.Handler, quiet bool, logFormat string) http.Han
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		requestPath := r.URL.Path // snapshot original wire path before rewrites; excludes RawQuery
-		rec := &statusRecorder{ResponseWriter: w}
+		id := ResolveClientIdentity(r, trustProxy, trustedNets)
+		rec := &statusRecorder{
+			ResponseWriter: w,
+			clientIP:       id.ClientIP,
+			host:           id.ForwardedHost,
+		}
 		inner.ServeHTTP(rec, r)
 		if rec.status == 0 {
 			rec.status = http.StatusOK
@@ -305,6 +367,9 @@ func wrapAccessLogger(inner http.Handler, quiet bool, logFormat string) http.Han
 				Status:     rec.status,
 				Bytes:      rec.bytes,
 				DurationUS: time.Since(start).Microseconds(),
+				ClientIP:   rec.clientIP,
+				Host:       rec.host,
+				User:       rec.user,
 				Note:       rec.note,
 			})
 			if err != nil {
@@ -316,10 +381,26 @@ func wrapAccessLogger(inner http.Handler, quiet bool, logFormat string) http.Han
 		}
 		note := ""
 		if rec.note != "" {
-			note = " [" + rec.note + "]"
+			note = " [" + sanitizeTextLogField(rec.note) + "]"
+		}
+		safeMethod := sanitizeTextLogField(r.Method)
+		safePath := sanitizeTextLogField(requestPath)
+		safeIP := sanitizeTextLogField(rec.clientIP)
+		if safeIP == "" {
+			safeIP = "-"
+		}
+		safeHost := sanitizeTextLogField(rec.host)
+		if safeHost == "" {
+			safeHost = "-"
+		}
+		userSuffix := ""
+		if rec.user != "" {
+			userSuffix = " user=" + sanitizeTextLogField(rec.user)
 		}
 		// Omit raw query strings in both text and JSON access logs so query tokens/codes never leak to stderr.
-		log.Printf("%s %d %s (%d B)%s %s", r.Method, rec.status, requestPath, rec.bytes, note, time.Since(start).Round(time.Microsecond))
+		log.Printf("%s %d %s (%d B)%s %s client=%s host=%s%s",
+			safeMethod, rec.status, safePath, rec.bytes, note, time.Since(start).Round(time.Microsecond),
+			safeIP, safeHost, userSuffix)
 	})
 }
 
@@ -904,7 +985,7 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 		writeNotFound(w, r, cfg.EnableCORS)
 	})
 
-	handler := wrapAccessLogger(core, cfg.Quiet, cfg.LogFormat)
+	handler := wrapAccessLogger(core, cfg.Quiet, cfg.LogFormat, cfg.TrustProxy, trustedNets)
 
 	return &ServerRuntime{
 		Handler: handler,
