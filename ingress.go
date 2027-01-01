@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // CanonicalPath is a sealed, parse-once representation of a validated HTTP URL path.
@@ -258,6 +260,52 @@ func (rp RoutePrefix) Strip(cp CanonicalPath) string {
 		return rest
 	}
 	return w
+}
+
+func foldRuneForScopeMatch(r rune) rune {
+	if r >= utf8.RuneSelf {
+		// Smallest member of the simple case-folding orbit, so that e.g. the Kelvin
+		// sign (U+212A) and long s (U+017F) land on the same rune as `k` and `s`.
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		r = least
+	}
+	if r >= 'A' && r <= 'Z' {
+		r += 'a' - 'A'
+	}
+	return r
+}
+
+// foldPathForScopeMatch returns the most permissive reading of a canonical path that
+// a proxied backend or a filesystem might apply, for fail-closed access-control
+// matching only (the request itself is forwarded unchanged):
+//   - `;params` are dropped from every segment (Tomcat, Jetty and Spring ignore them),
+//     which turns `..;` into `..` and resolves it as those servers would;
+//   - letters are case-folded (case-insensitive routers and filesystems).
+func foldPathForScopeMatch(clean string) string {
+	plain := true
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if c == ';' || (c >= 'A' && c <= 'Z') || c >= utf8.RuneSelf {
+			plain = false
+			break
+		}
+	}
+	if plain {
+		return clean
+	}
+	segs := strings.Split(clean, "/")
+	for i, seg := range segs {
+		if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+			seg = seg[:semi]
+		}
+		segs[i] = strings.Map(foldRuneForScopeMatch, seg)
+	}
+	return path.Clean("/" + strings.Join(segs, "/"))
 }
 
 // SortByRoutePrefixDesc sorts items longest-prefix-first (most specific segment prefix wins),
