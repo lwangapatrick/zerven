@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -60,7 +61,16 @@ func ValidateEnvPrefixes(prefixesRaw string) ([]string, error) {
 
 func isSensitiveEnvKeyName(key string) bool {
 	upper := strings.ToUpper(key)
-	for _, suf := range []string{"_SECRET", "_PASSWORD", "_PRIVATE_KEY", "_PASSWD", "_CLIENT_SECRET"} {
+	for _, suf := range []string{
+		"_SECRET",
+		"_PASSWORD",
+		"_PRIVATE_KEY",
+		"_PASSWD",
+		"_CLIENT_SECRET",
+		"_TOKEN",
+		"_API_KEY",
+		"_CREDENTIALS",
+	} {
 		if strings.HasSuffix(upper, suf) {
 			return true
 		}
@@ -149,7 +159,8 @@ func (a *InMemoryAsset) ServeHTTP(w http.ResponseWriter, r *http.Request, enable
 
 // CollectPublicEnv filters `environ` strictly by validated prefixes such as
 // `PUBLIC_` or `VITE_PUBLIC_` while automatically excluding keys matching
-// `*_SECRET` / `*_PASSWORD` / `*_PRIVATE_KEY` so backend secrets are never exposed.
+// sensitive suffixes (`*_SECRET`, `*_PASSWORD`, `*_PRIVATE_KEY`, `*_TOKEN`,
+// `*_API_KEY`, `*_CREDENTIALS`) and logging exposed variable names once at startup.
 func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
 	var prefixes []string
 	for _, p := range strings.Split(prefixesRaw, ",") {
@@ -180,6 +191,14 @@ func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
 				break
 			}
 		}
+	}
+	if len(collected) > 0 {
+		names := make([]string, 0, len(collected))
+		for k := range collected {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		log.Printf("runtime env: exposing %d variable(s) in browser bundle: %s", len(names), strings.Join(names, ", "))
 	}
 	return collected
 }
