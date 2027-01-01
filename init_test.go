@@ -91,8 +91,8 @@ func TestInitFrameworkDetectionAndConfigCompatibility(t *testing.T) {
 				t.Fatal(err)
 			}
 			df := string(dockerfileBytes)
-			if !strings.Contains(df, "FROM scratch") || !strings.Contains(df, "USER 65532:65532") {
-				t.Fatalf("Dockerfile missing FROM scratch hardening:\n%s", df)
+			if !strings.Contains(df, "FROM scratch") || !strings.Contains(df, "USER 65532:65532") || !strings.Contains(df, "chmod -R a+rX ") {
+				t.Fatalf("Dockerfile missing FROM scratch or world-read chmod hardening:\n%s", df)
 			}
 			if tc.pkgJSON != "" && !strings.Contains(df, "/app/"+tc.wantOutDir) {
 				t.Fatalf("Node Dockerfile missing output dir %s:\n%s", tc.wantOutDir, df)

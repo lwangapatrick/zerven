@@ -147,6 +147,7 @@ async function writeAtomic(dst, rawLen, st, buf) {
   if (!buf || buf.length >= rawLen) return false;
   const tmp = dst + ".tmp";
   await fs.writeFile(tmp, buf, { mode: 0o644 });
+  await fs.chmod(tmp, 0o644);
   await fs.utimes(tmp, st.atime, st.mtime);
   await fs.rename(tmp, dst);
   return true;
@@ -201,13 +202,13 @@ func PrecompressTree(rootDir string) (PrecompressStats, error) {
 			return walkErr
 		}
 		if d.IsDir() {
-			return os.Chmod(p, 0o755)
-		}
-		if !d.Type().IsRegular() {
+			if p != rootAbs && strings.HasPrefix(d.Name(), ".") && (filepath.Dir(p) != rootAbs || d.Name() != ".well-known") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		if err := os.Chmod(p, 0o644); err != nil {
-			return err
+		if !d.Type().IsRegular() || strings.HasPrefix(d.Name(), ".") {
+			return nil
 		}
 		if isSidecarPath(p) || !isCompressibleExt(p) {
 			return nil
@@ -224,12 +225,13 @@ func PrecompressTree(rootDir string) (PrecompressStats, error) {
 		stats.RawBytes += int64(len(rawBytes))
 		eligiblePaths = append(eligiblePaths, p)
 
-		// 1. Pure Go stdlib level-9 `.gz` sidecar
+		// 1. Pure Go stdlib level-9 `.gz` sidecar (explicit 0644 on created sidecar only)
 		tmpGz := p + ".gz.tmp"
 		outFile, err := os.OpenFile(tmpGz, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 		if err != nil {
 			return err
 		}
+		_ = outFile.Chmod(0o644)
 		gw, err := gzip.NewWriterLevel(outFile, gzip.BestCompression)
 		if err != nil {
 			_ = outFile.Close()
