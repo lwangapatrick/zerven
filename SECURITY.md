@@ -17,7 +17,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.x` (compiled with latest patched Go toolchain) | Yes |
+| `2.0.x` (compiled with latest patched Go toolchain) | Yes |
+| `1.x` | No (upgrade to `2.0.x`) |
 
 ## Reporting a Vulnerability
 
