@@ -69,8 +69,9 @@ func ParseRewriteRules(specs []string) ([]RewriteRule, error) {
 	return rules, nil
 }
 
-// EvaluateRewrites tests `reqPath` against rules in order, returning (newTarget, statusCode, matched).
-func EvaluateRewrites(reqPath string, rules []RewriteRule) (string, int, bool) {
+// EvaluateRewritesWithRule tests `reqPath` against rules in order, returning
+// (expandedTarget, statusCode, configuredRuleTarget, matched).
+func EvaluateRewritesWithRule(reqPath string, rules []RewriteRule) (string, int, string, bool) {
 	for _, rule := range rules {
 		loc := rule.Pattern.FindStringSubmatchIndex(reqPath)
 		if loc == nil {
@@ -78,7 +79,13 @@ func EvaluateRewrites(reqPath string, rules []RewriteRule) (string, int, bool) {
 		}
 		var dst []byte
 		dst = rule.Pattern.ExpandString(dst, rule.Target, reqPath, loc)
-		return string(dst), rule.StatusCode, true
+		return string(dst), rule.StatusCode, rule.Target, true
 	}
-	return "", 0, false
+	return "", 0, "", false
+}
+
+// EvaluateRewrites tests `reqPath` against rules in order, returning (newTarget, statusCode, matched).
+func EvaluateRewrites(reqPath string, rules []RewriteRule) (string, int, bool) {
+	target, code, _, matched := EvaluateRewritesWithRule(reqPath, rules)
+	return target, code, matched
 }

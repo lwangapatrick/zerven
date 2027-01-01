@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"net/http"
 	"os"
 	"regexp"
@@ -15,6 +16,57 @@ import (
 )
 
 var validJSIdentRe = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+
+var blockedEnvPrefixes = []string{
+	"ZERVEN_",
+	"AWS_",
+	"GITHUB_",
+	"GITLAB_",
+	"DATABASE_",
+	"SECRET_",
+	"PRIVATE_",
+	"OPENAI_",
+	"ANTHROPIC_",
+	"GOOGLE_",
+	"AZURE_",
+}
+
+// ValidateEnvPrefixes enforces safe browser-facing `-env-prefix` conventions so broad
+// single-character prefixes (e.g. `P`) or server secret namespaces (`ZERVEN_`, `AWS_`,
+// `DATABASE_`) cannot accidentally dump backend environment secrets into `window.__ENV__`.
+func ValidateEnvPrefixes(prefixesRaw string) ([]string, error) {
+	if strings.TrimSpace(prefixesRaw) == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, raw := range strings.Split(prefixesRaw, ",") {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if len(p) < 3 || !strings.HasSuffix(p, "_") {
+			return nil, fmt.Errorf("unsafe -env-prefix %q: browser runtime env prefixes must be at least 3 characters and end with '_' (e.g. PUBLIC_, VITE_, NEXT_PUBLIC_)", p)
+		}
+		upper := strings.ToUpper(p)
+		for _, blocked := range blockedEnvPrefixes {
+			if upper == blocked || strings.HasPrefix(upper, blocked) {
+				return nil, fmt.Errorf("unsafe -env-prefix %q: server/credential prefix %q cannot be injected into browser HTML", p, blocked)
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func isSensitiveEnvKeyName(key string) bool {
+	upper := strings.ToUpper(key)
+	for _, suf := range []string{"_SECRET", "_PASSWORD", "_PRIVATE_KEY", "_PASSWD", "_CLIENT_SECRET"} {
+		if strings.HasSuffix(upper, suf) {
+			return true
+		}
+	}
+	return strings.Contains(upper, "_SECRET_") || strings.Contains(upper, "_PRIVATE_KEY_")
+}
 
 // InMemoryAsset holds an asset transformed once at boot in RAM (zero disk writes,
 // safe for `FROM scratch` + `readOnlyRootFilesystem: true`) along with a pre-built
@@ -95,8 +147,9 @@ func (a *InMemoryAsset) ServeHTTP(w http.ResponseWriter, r *http.Request, enable
 	}
 }
 
-// CollectPublicEnv filters `environ` strictly by non-empty prefixes such as
-// `PUBLIC_` or `VITE_PUBLIC_` so backend secrets are never exposed.
+// CollectPublicEnv filters `environ` strictly by validated prefixes such as
+// `PUBLIC_` or `VITE_PUBLIC_` while automatically excluding keys matching
+// `*_SECRET` / `*_PASSWORD` / `*_PRIVATE_KEY` so backend secrets are never exposed.
 func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
 	var prefixes []string
 	for _, p := range strings.Split(prefixesRaw, ",") {
@@ -119,6 +172,10 @@ func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
 		val := kv[eq+1:]
 		for _, pref := range prefixes {
 			if strings.HasPrefix(key, pref) {
+				if isSensitiveEnvKeyName(key) {
+					log.Printf("security notice: skipped injecting sensitive-named environment variable %q into window.__ENV__", key)
+					break
+				}
 				collected[key] = val
 				break
 			}
