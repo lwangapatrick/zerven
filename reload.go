@@ -102,8 +102,11 @@ func inspectSingleSitePure(scope string, cfg Config, allowProxyOnly bool) ([]str
 
 	var warnings []string
 
-	proxyOnly := allowProxyOnly && strings.TrimSpace(cfg.RootDir) == "" && len(cfg.ProxyRules) > 0
-	if !proxyOnly {
+	rootless := allowProxyOnly && strings.TrimSpace(cfg.RootDir) == ""
+	if err := checkRootlessSiteHasRoutes(cfg, rootless); err != nil {
+		return nil, fmt.Errorf("%s%w", scope, err)
+	}
+	if !rootless {
 		rootAbs, err := filepath.Abs(cfg.RootDir)
 		if err != nil {
 			return nil, fmt.Errorf("%s%w", scope, err)

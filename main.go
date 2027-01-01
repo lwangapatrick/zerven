@@ -402,7 +402,32 @@ func resolveWithinRoot(rootAbs, rootReal string, cp CanonicalPath) (string, fs.F
 	if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
 		return "", nil, false
 	}
+	// On filesystems that treat different spellings as one file (case-insensitive
+	// APFS/NTFS, 8.3 short names, trailing dots), `/ADMIN/x` would open `admin/x`
+	// after Basic Auth, proxy and immutable prefixes were matched against `/ADMIN`.
+	// Serve a file only under the exact name it has on disk.
+	if rootNeedsExactNames(rootReal) && !hasExactOnDiskNames(rootAbs, relFromSlash) {
+		return "", nil, false
+	}
 	return candReal, fi, true
+}
+
+// checkRootlessSiteHasRoutes rejects a virtual host that has no "root" and also no
+// "proxy" or "rewrite" rule: it could answer nothing but 404, so it is almost
+// certainly a site whose "root" was left out by mistake. Shared by the runtime
+// builder and `zerven validate` so the two can never disagree.
+func checkRootlessSiteHasRoutes(cfg Config, rootless bool) error {
+	if !rootless {
+		return nil
+	}
+	for _, list := range [][]string{cfg.ProxyRules, cfg.RewriteSpecs} {
+		for _, rule := range list {
+			if strings.TrimSpace(rule) != "" {
+				return nil
+			}
+		}
+	}
+	return errors.New("no \"root\", \"proxy\" or \"rewrite\" configured (set \"root\" to serve static files)")
 }
 
 func isRegularFileWithinRoot(rootAbs, rootReal string, cp CanonicalPath) (string, fs.FileInfo, bool) {
@@ -601,8 +626,14 @@ func buildSingleSiteRuntime(cfg Config, allowProxyOnly bool) (*ServerRuntime, er
 	if cfg.LogFormat != "" && cfg.LogFormat != "text" && cfg.LogFormat != "json" {
 		return nil, fmt.Errorf("invalid log format %q (want text or json)", cfg.LogFormat)
 	}
-	proxyOnly := allowProxyOnly && strings.TrimSpace(cfg.RootDir) == "" && len(cfg.ProxyRules) > 0
-	hasStaticRoot := !proxyOnly
+	// A virtual host (or the vhost default site) that sets no "root" has no static
+	// tree at all. It must never fall through to filepath.Abs(""), which is the
+	// process working directory: the config directory under `zerven service`, or "/".
+	rootless := allowProxyOnly && strings.TrimSpace(cfg.RootDir) == ""
+	if err := checkRootlessSiteHasRoutes(cfg, rootless); err != nil {
+		return nil, err
+	}
+	hasStaticRoot := !rootless
 	var rootAbs, rootReal string
 	if hasStaticRoot {
 		var err error
