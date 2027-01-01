@@ -6,6 +6,8 @@ ARG TARGETARCH
 RUN apk add --no-cache ca-certificates
 WORKDIR /src
 COPY go.mod *.go ./
+COPY internal ./internal
+COPY README.md ./README.md
 RUN CGO_ENABLED=0 go test ./... && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH:-amd64} \
       go build -trimpath -ldflags="-s -w" -o /zerven . && \

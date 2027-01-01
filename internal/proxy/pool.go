@@ -1,0 +1,677 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/lwangapatrick/zerven/v2/internal/httpx"
+	"github.com/lwangapatrick/zerven/v2/internal/ingress"
+)
+
+const (
+	// DefaultProxyMaxBodyBytes is the 10 MiB secure default cap on reverse-proxied request bodies.
+	DefaultProxyMaxBodyBytes   int64 = 10 << 20
+	defaultPassiveDeadCooldown       = 10 * time.Second
+)
+
+type upstreamNode struct {
+	target        *url.URL
+	label         string
+	healthOK      atomic.Bool
+	deadUntilNano atomic.Int64
+	warned404     atomic.Bool
+	inflight      atomic.Int64
+	proxy         *httputil.ReverseProxy
+}
+
+func (n *upstreamNode) isHealthy(nowNano int64) bool {
+	return n.healthOK.Load() && nowNano >= n.deadUntilNano.Load()
+}
+
+// UpstreamPool routes a canonicalized RoutePrefix across 1..N upstream HTTP/HTTPS backends.
+type UpstreamPool struct {
+	Prefix                string
+	RoutePrefix           ingress.RoutePrefix
+	StripPrefix           bool
+	Strategy              string
+	HealthPath            string
+	HealthInterval        time.Duration
+	PassiveCooldown       time.Duration
+	WriteIdleTimeout      time.Duration
+	ReadIdleTimeout       time.Duration
+	DebugHeaders          bool
+	TrustProxy            bool
+	TrustedNets           []*net.IPNet
+	MaxBodyBytes          int64
+	MaxBodyBytesUnlimited bool
+	transport             *http.Transport
+	nodes                 []*upstreamNode
+	rrCounter             atomic.Uint64
+	stopCh                chan struct{}
+}
+
+type retrySignalKey struct{}
+type ingressContextKey struct{}
+type clientBodyErrKey struct{}
+
+type clientBodyErrorTracker struct {
+	io.ReadCloser
+	failed *atomic.Bool
+}
+
+func (c *clientBodyErrorTracker) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.failed.Store(true)
+	}
+	return n, err
+}
+
+// FormatRedactedUpstreamLabel renders strictly `scheme://host[:port]`, omitting userinfo, path, query, and fragments.
+func FormatRedactedUpstreamLabel(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return (&url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   u.Host,
+	}).String()
+}
+
+type responseStartedTracker struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (rst *responseStartedTracker) WriteHeader(code int) {
+	rst.started = true
+	rst.ResponseWriter.WriteHeader(code)
+}
+
+func (rst *responseStartedTracker) Write(b []byte) (int, error) {
+	rst.started = true
+	return rst.ResponseWriter.Write(b)
+}
+
+func (rst *responseStartedTracker) Flush() {
+	if f, ok := rst.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (rst *responseStartedTracker) Unwrap() http.ResponseWriter {
+	return rst.ResponseWriter
+}
+
+func newPooledUpstreamTransport() *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   128,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func joinUpstreamBaseAndRest(basePath, restPath string) string {
+	if basePath == "" || basePath == "/" {
+		if restPath == "" || !strings.HasPrefix(restPath, "/") {
+			return "/" + restPath
+		}
+		return restPath
+	}
+	cleanBase := strings.TrimRight(basePath, "/")
+	if restPath == "" || restPath == "/" {
+		if strings.HasSuffix(basePath, "/") {
+			return cleanBase + "/"
+		}
+		return cleanBase
+	}
+	return cleanBase + "/" + strings.TrimLeft(restPath, "/")
+}
+
+func headerHasToken(h http.Header, key, want string) bool {
+	for _, line := range h.Values(key) {
+		for _, part := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsWebSocketUpgradeRequest permits protocol upgrades strictly for RFC 6455 WebSocket handshakes.
+func IsWebSocketUpgradeRequest(r *http.Request) bool {
+	return r != nil &&
+		headerHasToken(r.Header, "Connection", "upgrade") &&
+		headerHasToken(r.Header, "Upgrade", "websocket")
+}
+
+func stripNonWebSocketUpgradeHeaders(h http.Header) {
+	h.Del("Upgrade")
+	h.Del("HTTP2-Settings")
+	lines := h.Values("Connection")
+	if len(lines) == 0 {
+		return
+	}
+	var kept []string
+	for _, line := range lines {
+		for _, part := range strings.Split(line, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" || strings.EqualFold(tok, "upgrade") || strings.EqualFold(tok, "http2-settings") {
+				continue
+			}
+			kept = append(kept, tok)
+		}
+	}
+	if len(kept) == 0 {
+		h.Del("Connection")
+	} else {
+		h.Set("Connection", strings.Join(kept, ", "))
+	}
+}
+
+func (p *UpstreamPool) MatchesCanonical(cp ingress.CanonicalPath) bool {
+	return p.RoutePrefix.Matches(cp)
+}
+
+func (p *UpstreamPool) Matches(rawPath string) bool {
+	cp, err := ingress.ParseCanonicalPath(rawPath, "")
+	if err != nil {
+		return false
+	}
+	return p.MatchesCanonical(cp)
+}
+
+func (p *UpstreamPool) effectiveMaxBodyBytes() int64 {
+	if p.MaxBodyBytesUnlimited {
+		return 0
+	}
+	if p.MaxBodyBytes > 0 {
+		return p.MaxBodyBytes
+	}
+	return DefaultProxyMaxBodyBytes
+}
+
+func (p *UpstreamPool) effectivePassiveCooldown() time.Duration {
+	if p.PassiveCooldown > 0 {
+		return p.PassiveCooldown
+	}
+	return defaultPassiveDeadCooldown
+}
+
+func (p *UpstreamPool) effectiveWriteIdleTimeout() time.Duration {
+	if p.WriteIdleTimeout > 0 {
+		return p.WriteIdleTimeout
+	}
+	return httpx.DefaultWriteIdleTimeout
+}
+
+func (p *UpstreamPool) effectiveReadIdleTimeout() time.Duration {
+	if p.ReadIdleTimeout > 0 {
+		return p.ReadIdleTimeout
+	}
+	return httpx.DefaultReadIdleTimeout
+}
+
+// InspectProxySpecsPure validates proxy specifications without opening transports or health loops.
+func InspectProxySpecsPure(scope string, specs []string, strategy string) ([]string, error) {
+	st := strings.ToLower(strings.TrimSpace(strategy))
+	if st != "" && st != "round-robin" && st != "least-conn" {
+		return nil, fmt.Errorf("%sunsupported -lb-strategy %q (expected round-robin or least-conn)", scope, strategy)
+	}
+	var warnings []string
+	for _, rawSpec := range specs {
+		spec := strings.TrimSpace(rawSpec)
+		if spec == "" {
+			continue
+		}
+		if strings.HasPrefix(spec, "strip:") {
+			spec = strings.TrimSpace(strings.TrimPrefix(spec, "strip:"))
+		}
+		eq := strings.IndexByte(spec, '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("%sinvalid -proxy rule %q (expected [strip:]/prefix/=http://host1:port[,http://host2:port])", scope, rawSpec)
+		}
+		prefix := strings.TrimSpace(spec[:eq])
+		rp, pErr := ingress.ParseRoutePrefix(prefix)
+		if pErr != nil {
+			return nil, fmt.Errorf("%sproxy prefix %q: %w", scope, prefix, pErr)
+		}
+		targets := strings.Split(spec[eq+1:], ",")
+		count := 0
+		for _, rawTarget := range targets {
+			rawTarget = strings.TrimSpace(rawTarget)
+			if rawTarget == "" {
+				continue
+			}
+			u, err := url.Parse(rawTarget)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return nil, fmt.Errorf("%sinvalid proxy upstream %q for prefix %q (expected http:// or https:// host[:port])", scope, rawTarget, rp.Clean())
+			}
+			if u.User != nil {
+				warnings = append(warnings, fmt.Sprintf("%sproxy %q upstream %s embeds URL userinfo credentials; prefer upstream service tokens or mTLS", scope, rp.Clean(), FormatRedactedUpstreamLabel(u)))
+			}
+			if u.RawQuery != "" || u.Fragment != "" {
+				warnings = append(warnings, fmt.Sprintf("%sproxy %q upstream %s includes a static query/fragment component", scope, rp.Clean(), FormatRedactedUpstreamLabel(u)))
+			}
+			count++
+		}
+		if count == 0 {
+			return nil, fmt.Errorf("%sproxy rule for %q has no upstream URLs", scope, rp.Clean())
+		}
+	}
+	return warnings, nil
+}
+
+func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, stripPrefix bool, extraOpts ...func(*UpstreamPool)) (*UpstreamPool, error) {
+	rpPrefix, pErr := ingress.ParseRoutePrefix(prefix)
+	if pErr != nil {
+		return nil, fmt.Errorf("proxy prefix %q: %w", prefix, pErr)
+	}
+	strategy = strings.ToLower(strings.TrimSpace(strategy))
+	if strategy == "" {
+		strategy = "round-robin"
+	}
+	if strategy != "round-robin" && strategy != "least-conn" {
+		return nil, fmt.Errorf("unsupported -lb-strategy %q (expected round-robin or least-conn)", strategy)
+	}
+
+	tr := newPooledUpstreamTransport()
+	pool := &UpstreamPool{
+		Prefix:          rpPrefix.Clean(),
+		RoutePrefix:     rpPrefix,
+		StripPrefix:     stripPrefix,
+		Strategy:        strategy,
+		HealthPath:      strings.TrimSpace(healthPath),
+		HealthInterval:  healthInterval,
+		PassiveCooldown: defaultPassiveDeadCooldown,
+		DebugHeaders:    debugHeaders,
+		TrustProxy:      trustProxy,
+		transport:       tr,
+		stopCh:          make(chan struct{}),
+	}
+	for _, fn := range extraOpts {
+		fn(pool)
+	}
+
+	for _, raw := range rawTargets {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			tr.CloseIdleConnections()
+			return nil, fmt.Errorf("invalid proxy upstream %q for prefix %q (expected http:// or https:// host[:port])", raw, prefix)
+		}
+		targetURL := u
+		node := &upstreamNode{
+			target: targetURL,
+			label:  FormatRedactedUpstreamLabel(targetURL),
+		}
+		node.healthOK.Store(true)
+
+		rp := &httputil.ReverseProxy{
+			Transport:     tr,
+			FlushInterval: -1,
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				inReq := pr.In
+				outReq := pr.Out
+				ing, _ := inReq.Context().Value(ingressContextKey{}).(*ingress.IngressRequest)
+				var clientID ingress.ClientIdentity
+				var reqCP ingress.CanonicalPath
+				consumedAuth := false
+				if ing != nil {
+					clientID = ing.Client
+					reqCP = ing.Path
+					consumedAuth = ing.ConsumedBasicAuth
+				} else {
+					clientID = ingress.ResolveClientIdentity(inReq, pool.TrustProxy, pool.TrustedNets)
+					reqCP, _ = ingress.ParseCanonicalPath(inReq.URL.Path, inReq.URL.RawPath)
+				}
+
+				pr.SetURL(targetURL)
+
+				if !IsWebSocketUpgradeRequest(inReq) {
+					stripNonWebSocketUpgradeHeaders(outReq.Header)
+				}
+
+				for _, hdr := range []string{
+					"X-Original-URL",
+					"X-Rewrite-URL",
+					"Forwarded",
+					"CF-Connecting-IP",
+					"True-Client-IP",
+					"X-Client-IP",
+					"X-Cluster-Client-IP",
+					"X-Forwarded-For",
+					"X-Real-IP",
+				} {
+					outReq.Header.Del(hdr)
+				}
+				if consumedAuth {
+					outReq.Header.Del("Authorization")
+				}
+
+				outReq.Host = targetURL.Host
+
+				if stripPrefix {
+					stripped := pool.RoutePrefix.Strip(reqCP)
+					outReq.URL.Path = joinUpstreamBaseAndRest(targetURL.Path, stripped)
+					outReq.URL.RawPath = ""
+				} else {
+					outReq.URL.Path = joinUpstreamBaseAndRest(targetURL.Path, reqCP.WirePath())
+					outReq.URL.RawPath = ""
+				}
+
+				if clientID.ForwardedFor != "" {
+					outReq.Header.Set("X-Forwarded-For", clientID.ForwardedFor)
+				}
+				if clientID.ClientIP != "" {
+					outReq.Header.Set("X-Real-IP", clientID.ClientIP)
+				}
+				if clientID.ForwardedHost != "" {
+					outReq.Header.Set("X-Forwarded-Host", clientID.ForwardedHost)
+				}
+				if clientID.ForwardedProto != "" {
+					outReq.Header.Set("X-Forwarded-Proto", clientID.ForwardedProto)
+				}
+			},
+		}
+		if debugHeaders {
+			rp.ModifyResponse = func(resp *http.Response) error {
+				resp.Header.Set("X-Upstream-Backend", node.label)
+				return nil
+			}
+		}
+		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				httpx.SetNote(w, "413-max-body")
+				http.Error(w, "413 request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+
+			clientBodyFailed := false
+			if flagPtr, ok := r.Context().Value(clientBodyErrKey{}).(*atomic.Bool); ok && flagPtr != nil {
+				clientBodyFailed = flagPtr.Load()
+			}
+			clientCaused := r.Context().Err() != nil ||
+				errors.Is(err, context.Canceled) ||
+				(errors.Is(err, context.DeadlineExceeded) && r.Context().Err() != nil) ||
+				clientBodyFailed
+			if clientCaused {
+				if r.Context().Err() == nil {
+					http.Error(w, "bad request: client body read failed", http.StatusBadRequest)
+				}
+				return
+			}
+
+			node.deadUntilNano.Store(time.Now().Add(pool.effectivePassiveCooldown()).UnixNano())
+			if failedPtr, ok := r.Context().Value(retrySignalKey{}).(*bool); ok && failedPtr != nil {
+				if rst, isRST := w.(*responseStartedTracker); !isRST || !rst.started {
+					*failedPtr = true
+					return
+				}
+			}
+			http.Error(w, "bad gateway: upstream unavailable", http.StatusBadGateway)
+		}
+		node.proxy = rp
+		pool.nodes = append(pool.nodes, node)
+	}
+
+	if len(pool.nodes) == 0 {
+		tr.CloseIdleConnections()
+		return nil, fmt.Errorf("proxy rule for %q has no upstream URLs", prefix)
+	}
+
+	if len(pool.nodes) > 1 && pool.HealthPath != "" && pool.HealthInterval > 0 {
+		go pool.healthLoop()
+	}
+	return pool, nil
+}
+
+func (p *UpstreamPool) Close() {
+	select {
+	case <-p.stopCh:
+	default:
+		close(p.stopCh)
+	}
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
+}
+
+func (p *UpstreamPool) healthLoop() {
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: p.transport,
+	}
+	ticker := time.NewTicker(p.HealthInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case <-ticker.C:
+			for _, n := range p.nodes {
+				probeURL := strings.TrimRight(n.target.String(), "/") + "/" + strings.TrimLeft(p.HealthPath, "/")
+				resp, err := client.Get(probeURL)
+				if err != nil {
+					n.healthOK.Store(false)
+					continue
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusNotFound {
+					if n.warned404.CompareAndSwap(false, true) {
+						log.Printf("lb notice: upstream %s returned 404 for health path %q; treating node as alive (configure -lb-health-path or set \"\" to disable)", n.label, p.HealthPath)
+					}
+					n.healthOK.Store(true)
+					n.deadUntilNano.Store(0)
+					continue
+				}
+				ok := (resp.StatusCode >= 200 && resp.StatusCode < 400) ||
+					resp.StatusCode == http.StatusUnauthorized ||
+					resp.StatusCode == http.StatusForbidden
+				n.healthOK.Store(ok)
+				if ok {
+					n.deadUntilNano.Store(0)
+				}
+			}
+		}
+	}
+}
+
+func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool) (*upstreamNode, int) {
+	total := len(p.nodes)
+	if total == 0 {
+		return nil, 0
+	}
+	nowNano := time.Now().UnixNano()
+	start := int(p.rrCounter.Add(1)-1) % total
+	if p.Strategy == "least-conn" {
+		var best *upstreamNode
+		var bestLoad int64
+		for i := 0; i < total; i++ {
+			n := p.nodes[(start+i)%total]
+			if excluded[n] || !n.isHealthy(nowNano) {
+				continue
+			}
+			load := n.inflight.Load()
+			if best == nil || load < bestLoad {
+				best = n
+				bestLoad = load
+			}
+		}
+		return best, start
+	}
+
+	for i := 0; i < total; i++ {
+		cand := p.nodes[(start+i)%total]
+		if !excluded[cand] && cand.isHealthy(nowNano) {
+			return cand, start
+		}
+	}
+	return nil, start
+}
+
+func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	cp, err := ingress.ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	ing := &ingress.IngressRequest{
+		Raw:         r,
+		InitialPath: cp,
+		Path:        cp,
+		Client:      ingress.ResolveClientIdentity(r, p.TrustProxy, p.TrustedNets),
+	}
+	p.ServeIngress(w, ing)
+}
+
+func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressRequest) {
+	r := ing.Raw
+	bodyless := r.ContentLength == 0 && len(r.TransferEncoding) == 0
+
+	upgrade := IsWebSocketUpgradeRequest(r)
+	rc := http.NewResponseController(w)
+
+	var clientBodyFailed atomic.Bool
+	bodyCap := p.effectiveMaxBodyBytes()
+	if bodyCap > 0 && r.ContentLength > bodyCap {
+		httpx.SetNote(w, "413-max-body")
+		http.Error(w, "413 request entity too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if r.Body != nil && r.Body != http.NoBody {
+		if !upgrade {
+			readIdle := p.effectiveReadIdleTimeout()
+			writeIdle := p.effectiveWriteIdleTimeout()
+			_ = rc.SetReadDeadline(time.Now().Add(readIdle))
+			r.Body = &httpx.SlidingReadDeadlineBody{
+				ReadCloser:   r.Body,
+				RC:           rc,
+				Timeout:      readIdle,
+				WriteTimeout: writeIdle,
+			}
+		}
+		if bodyCap > 0 {
+			r.Body = http.MaxBytesReader(w, r.Body, bodyCap)
+		}
+		r.Body = &clientBodyErrorTracker{ReadCloser: r.Body, failed: &clientBodyFailed}
+	}
+
+	outW := w
+	if upgrade {
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
+	} else {
+		outW = httpx.NewSlidingWriteDeadlineWriter(w, p.effectiveWriteIdleTimeout())
+	}
+
+	baseCtx := context.WithValue(r.Context(), ingressContextKey{}, ing)
+	baseCtx = context.WithValue(baseCtx, clientBodyErrKey{}, &clientBodyFailed)
+
+	idempotent := (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) && !upgrade && bodyless
+	maxAttempts := 1
+	if idempotent && len(p.nodes) > 1 {
+		maxAttempts = len(p.nodes)
+	}
+
+	excluded := make(map[*upstreamNode]bool, len(p.nodes))
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		node, startIdx := p.pickNode(excluded)
+		if node == nil {
+			total := len(p.nodes)
+			for i := 0; i < total; i++ {
+				cand := p.nodes[(startIdx+i)%total]
+				if !excluded[cand] {
+					node = cand
+					break
+				}
+			}
+			if node == nil {
+				break
+			}
+		}
+
+		excluded[node] = true
+		node.inflight.Add(1)
+
+		if idempotent && attempt+1 < maxAttempts {
+			dialFailed := false
+			rst := &responseStartedTracker{ResponseWriter: outW}
+			ctx := context.WithValue(baseCtx, retrySignalKey{}, &dialFailed)
+			reqAttempt := r.Clone(ctx)
+			node.proxy.ServeHTTP(rst, reqAttempt)
+			node.inflight.Add(-1)
+			if dialFailed && !rst.started {
+				continue
+			}
+			httpx.SetNote(w, "lb->"+node.label)
+			return
+		}
+
+		httpx.SetNote(w, "lb->"+node.label)
+		node.proxy.ServeHTTP(outW, r.Clone(baseCtx))
+		node.inflight.Add(-1)
+		return
+	}
+
+	httpx.SetNote(w, "503-all-upstreams-down")
+	http.Error(w, "service unavailable: all upstream backends failed", http.StatusServiceUnavailable)
+}
+
+func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, defaultStrip bool, extraOpts ...func(*UpstreamPool)) ([]*UpstreamPool, error) {
+	var pools []*UpstreamPool
+	for _, spec := range specs {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		ruleStrip := defaultStrip
+		if strings.HasPrefix(spec, "strip:") {
+			ruleStrip = true
+			spec = strings.TrimPrefix(spec, "strip:")
+		}
+		eqIdx := strings.Index(spec, "=")
+		if eqIdx <= 0 {
+			for _, p := range pools {
+				p.Close()
+			}
+			return nil, fmt.Errorf("invalid -proxy rule %q (expected [strip:]/prefix/=http://host1:port[,http://host2:port])", spec)
+		}
+		prefix := strings.TrimSpace(spec[:eqIdx])
+		targets := strings.Split(spec[eqIdx+1:], ",")
+		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders, trustProxy, ruleStrip, extraOpts...)
+		if err != nil {
+			for _, p := range pools {
+				p.Close()
+			}
+			return nil, err
+		}
+		pools = append(pools, pool)
+	}
+	ingress.SortByRoutePrefixDesc(pools, func(p *UpstreamPool) ingress.RoutePrefix { return p.RoutePrefix })
+	return pools, nil
+}

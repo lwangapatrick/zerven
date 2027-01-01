@@ -2,7 +2,7 @@
 # Compiles the SPA once, pre-compresses `.br` (lvl 11) + `.zst` (lvl 19) + `.gz` (lvl 9)
 # sidecars, and runs inside `FROM scratch` as non-root 65532:65532 with
 # `readOnlyRootFilesystem: true` and RAM-only `PUBLIC_*` runtime env injection!
-FROM ghcr.io/lwangapatrick/zerven:latest AS zerven-bin
+FROM ghcr.io/lwangapatrick/zerven:v2.0.2 AS zerven-bin
 
 FROM node:24-alpine AS build-spa
 WORKDIR /app
@@ -12,7 +12,7 @@ COPY . .
 RUN npm run build
 # Pre-build .gz (Go stdlib lvl 9) + .br (lvl 11) & .zst (lvl 19) via Node's built-in node:zlib!
 COPY --from=zerven-bin /zerven /usr/local/bin/zerven
-RUN zerven -precompress /app/dist
+RUN zerven -precompress /app/dist && chmod -R a+rX /app/dist
 
 FROM scratch
 COPY --from=zerven-bin /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

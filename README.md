@@ -43,6 +43,7 @@
 
 - **Automatic public Let's Encrypt / ACME issuance:** Stay on **Caddy** if you want the web server itself to obtain public ACME certificates without Certbot or an edge proxy. `zerven` terminates TLS via PEM files (`-tls-cert` / `-tls-key` with automatic hot-reload on renewal) or runs behind an ingress/CDN that terminates public TLS.
 - **Dynamic modules, scripting, FastCGI & disk proxy caching:** Stay on **NGINX** or **OpenResty** if you need `load_module`, Lua/OpenResty, `njs`, PHP-FPM `fastcgi_pass`, `proxy_cache` upstream disk caching, outbound forward proxying, or HTTP/3 QUIC (`zerven` uses Go stdlib `net/http` HTTP/1.1 & HTTP/2). `zerven from-nginx -strict` flags unsupported directives for manual review rather than silently dropping them.
+- **Encoded slashes in URL paths (`%2F` / `%5C`):** Every request path is canonicalized once at the front door, and percent-encoded path separators (`%2F`, `%2f`, `%5C`, `%5c`) and NUL bytes (`%00`) are rejected unconditionally with `400 Bad Request` across both static and `-proxy` routes to eliminate path-confusion discrepancies between edge Basic Auth / route-prefix matching and upstream decoders. APIs that embed encoded slashes inside path segments (for example `/api/repos/org%2Fname`) must pass those identifiers via query parameters or request bodies, or run behind a proxy that forwards undecoded paths.
 - **Custom middleware boundary:** Common middleware (rate limiting, Basic Auth, regex rewrites, CORS, security headers, and compression) is built in and configured declaratively. Custom business logic runs in your own upstream process over HTTP. `zerven` does not load in-process plugins or run embedded scripts inside the server; if you need Lua-level programmability inside the server, stay on NGINX or OpenResty.
 - **Maturity trade-off:** `zerven` is a younger, narrower codebase than NGINX. Its security posture comes from removing unneeded components (`FROM scratch` with `0` OS packages and no shell, `0` third-party Go modules, Go stdlib `net/http` + `crypto/tls`, `-race` CI tests, native `testing.F` fuzz targets, `govulncheck`, and automated Trivy container scans in CI).
 
@@ -143,7 +144,7 @@ resolve relative to the directory containing `zerven.json`, while explicit CLI f
 use the current working directory. An explicit flag wins regardless of argument order. Passing
 `-rewrite` or `-proxy` replaces that entire list with the rules from the command line.
 
-Use the flag names without the dash: `root`, `spa`, `list`, `gzip`, `cors`, `quiet`,
+Use the flag names without the dash: `root`, `spa`, `list`, `dotfiles`, `gzip`, `cors`, `quiet`,
 `log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
 `lb-health-interval`, `rewrite`, `basic-auth`, `rate`, `burst`, `trust-proxy`,
 `trusted-proxies`, `max-body-bytes`, `env-prefix`, `env-global`, `debug-headers`,
@@ -164,7 +165,7 @@ The path is the original request path before rewrites, without the query string.
 The timestamp is the UTC request start time and the duration is in microseconds.
 
 ```json
-{"ts":"2026-12-29T12:00:00Z","method":"GET","path":"/assets/app.js","status":200,"bytes":14280,"duration_us":184,"note":"br-sidecar"}
+{"ts":"2026-12-29T12:00:00Z","method":"GET","path":"/assets/app.js","status":200,"bytes":14280,"duration_us":184,"client_ip":"127.0.0.1","host":"localhost:3000","note":"br-sidecar"}
 ```
 
 The default is `-log-format text`. Use `-quiet` to disable access logs in either format.
@@ -242,7 +243,7 @@ Run the reproducible benchmark protocol, race-detector suite, and native Go stdl
 ```bash
 ./benchmarks/shootout.sh
 go test -race ./...
-go test -fuzz=FuzzConvertNginxString -fuzztime=10s ./...
+go test -fuzz=FuzzConvertNginxString -fuzztime=10s .
 ```
 
 ---

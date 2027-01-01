@@ -2,13 +2,33 @@ package main
 
 import (
 	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/lwangapatrick/zerven/v2/internal/config"
+	"github.com/lwangapatrick/zerven/v2/internal/ingress"
+	"github.com/lwangapatrick/zerven/v2/internal/nginx"
+	"github.com/lwangapatrick/zerven/v2/internal/server"
 )
+
+func TestZeroDependencyGoModInvariant(t *testing.T) {
+	modBytes, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	if strings.Contains(string(modBytes), "require") {
+		t.Fatalf("go.mod must remain 100%% pure Go stdlib with zero require directives:\n%s", string(modBytes))
+	}
+	if _, err := os.Stat("go.sum"); err == nil {
+		t.Fatal("go.sum must not exist in zero-dependency pure Go stdlib repository")
+	}
+}
 
 // FuzzMalformedAndTraversalPaths fuzzes the front-door HTTP path sanitizer and
 // SPA router to ensure arbitrary raw/encoded paths never panic, never escape the
@@ -33,7 +53,7 @@ func FuzzMalformedAndTraversalPaths(f *testing.F) {
 	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("<h1>SPA</h1>"), 0o600); err != nil {
 		f.Fatal(err)
 	}
-	rt, err := NewServerRuntime(Config{
+	rt, err := server.NewServerRuntime(config.Config{
 		RootDir: root,
 		SPAMode: true,
 		Quiet:   true,
@@ -44,7 +64,7 @@ func FuzzMalformedAndTraversalPaths(f *testing.F) {
 	f.Cleanup(rt.Close)
 
 	f.Fuzz(func(t *testing.T, rawTarget string) {
-		_ = isMalformedOrTraversalPath(rawTarget, rawTarget)
+		_ = ingress.IsMalformedOrTraversalPath(rawTarget, rawTarget)
 		req, err := http.NewRequest(http.MethodGet, "http://example.com/", nil)
 		if err != nil {
 			return
@@ -63,8 +83,8 @@ func FuzzMalformedAndTraversalPaths(f *testing.F) {
 
 // FuzzConvertNginxString fuzzes the pure-stdlib NGINX tokenizer, AST parser, and
 // 4-state migration auditor to verify arbitrary/corrupt inputs never panic and
-// every successful conversion decodes cleanly through `applyConfigFile` with
-// directive bucket counts summing to 100% of `TotalDirectives`.
+// every successful conversion decodes cleanly through config.ApplyConfigFile with
+// directive bucket counts summing to 100% of TotalDirectives.
 func FuzzConvertNginxString(f *testing.F) {
 	for _, seed := range []string{
 		`server { listen 80; server_name app.local; root /var/www/app; location / { try_files $uri /index.html; } }`,
@@ -77,7 +97,7 @@ func FuzzConvertNginxString(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, conf string) {
-		res, err := ConvertNginxString(conf, "")
+		res, err := nginx.ConvertNginxString(conf, "")
 		if err != nil {
 			return
 		}
@@ -90,8 +110,8 @@ func FuzzConvertNginxString(f *testing.F) {
 		if err := os.WriteFile(tmp, res.JSONBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		var cfg Config
-		if err := applyConfigFile(tmp, flag.NewFlagSet("fuzz", flag.ContinueOnError), &cfg); err != nil {
+		var cfg config.Config
+		if err := config.ApplyConfigFile(tmp, flag.NewFlagSet("fuzz", flag.ContinueOnError), &cfg); err != nil {
 			t.Fatalf("generated zerven.json failed schema validation: %v\nJSON:\n%s", err, string(res.JSONBytes))
 		}
 	})
@@ -99,7 +119,7 @@ func FuzzConvertNginxString(f *testing.F) {
 
 // FuzzEvaluateRewrites fuzzes RE2 rewrite evaluation across arbitrary request paths.
 func FuzzEvaluateRewrites(f *testing.F) {
-	rules, err := ParseRewriteRules([]string{
+	rules, err := ingress.ParseRewriteRules([]string{
 		`^/legacy/(.*)$=/app/$1:301`,
 		`^/docs/([a-z0-9-]+)$=/guide/$1`,
 	})
@@ -110,6 +130,85 @@ func FuzzEvaluateRewrites(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(_ *testing.T, reqPath string) {
-		_, _, _ = EvaluateRewrites(reqPath, rules)
+		_, _, _ = ingress.EvaluateRewrites(reqPath, rules)
+	})
+}
+
+// FuzzCanonicalIngressInvariants asserts across arbitrary fuzzed paths that an
+// unauthenticated caller can NEVER read `/admin/*` static secrets or reach an
+// `/admin-api/*` upstream backend regardless of slashes, dot segments, or %-encoding.
+func FuzzCanonicalIngressInvariants(f *testing.F) {
+	for _, seed := range []string{
+		"/admin/secret.txt",
+		"//admin/secret.txt",
+		"/./admin/secret.txt",
+		"/%2fadmin/secret.txt",
+		"/%2e/admin/secret.txt",
+		"/%252e.%252fadmin/secret.txt",
+		"/admin-api/keys",
+		"//admin-api//keys",
+		"/admin-apixyz",
+		"/public-alias",
+	} {
+		f.Add(seed)
+	}
+
+	root := f.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "admin"), 0o755); err != nil {
+		f.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("PUBLIC_HOME"), 0o600); err != nil {
+		f.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "admin", "secret.txt"), []byte("PROTECTED_STATIC_SECRET"), 0o600); err != nil {
+		f.Fatal(err)
+	}
+
+	var protectedUpstreamReached atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		protectedUpstreamReached.Add(1)
+		_, _ = io.WriteString(w, "PROTECTED_UPSTREAM_SECRET")
+	}))
+	f.Cleanup(upstream.Close)
+
+	cred, err := ingress.HashBasicAuthPassword("admin", "fuzz-invariant-password")
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	rt, err := server.NewServerRuntime(config.Config{
+		RootDir: root,
+		SPAMode: true,
+		Quiet:   true,
+		BasicAuthSpecs: []string{
+			"/admin=" + cred,
+			"/admin-api=" + cred,
+		},
+		ProxyRules:   []string{"/admin-api=" + upstream.URL},
+		RewriteSpecs: []string{"^/public-alias$=/admin/secret.txt"},
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(rt.Close)
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		req, err := http.NewRequest(http.MethodGet, "http://example.com/", nil)
+		if err != nil {
+			return
+		}
+		p := raw
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		req.URL.Path = p
+		rec := httptest.NewRecorder()
+		rt.Handler.ServeHTTP(rec, req)
+
+		body := rec.Body.String()
+		if strings.Contains(body, "PROTECTED_STATIC_SECRET") || strings.Contains(body, "PROTECTED_UPSTREAM_SECRET") || protectedUpstreamReached.Load() > 0 {
+			t.Fatalf("INVARIANT VIOLATION for unauthenticated path %q: status=%d body=%q upstreamHits=%d",
+				raw, rec.Code, body, protectedUpstreamReached.Load())
+		}
 	})
 }

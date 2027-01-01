@@ -13,9 +13,9 @@ jobs:
     name: Go Stdlib Tests, Race Detector & govulncheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: stable
 
@@ -27,7 +27,7 @@ jobs:
           fi
 
       - name: Run golangci-lint Static Analysis
-        uses: golangci/golangci-lint-action@v10
+        uses: golangci/golangci-lint-action@cc093231b8ee9ab1ca0dcfd8cd421bed99bc4d2d # v10
         with:
           version: v2.16
 
@@ -38,7 +38,7 @@ jobs:
 
       - name: Run Official Go Vulnerability Check (govulncheck)
         run: |
-          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Build Static CGO_ENABLED=0 Linux Binary
         run: |
@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: verify-go-and-vulns
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build FROM scratch Docker Image
         run: docker build -t zerven:ci .
@@ -73,7 +73,7 @@ jobs:
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
-            ghcr.io/aquasecurity/trivy:latest image \
+            ghcr.io/aquasecurity/trivy:0.77.0 image \
             --exit-code 1 \
             --severity CRITICAL,HIGH,MEDIUM,LOW \
             zerven:ci
