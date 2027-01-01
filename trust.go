@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,6 +25,16 @@ type commandRunner func(name string, args ...string) ([]byte, error)
 func defaultCommandRunner(name string, args ...string) ([]byte, error) {
 	cmd := exec.Command(name, args...)
 	return cmd.CombinedOutput()
+}
+
+type linuxCAAnchor struct {
+	path    string
+	updater string
+}
+
+var linuxSystemCAAnchors = []linuxCAAnchor{
+	{path: "/usr/local/share/ca-certificates/zerven-local-ca.crt", updater: "update-ca-certificates"},
+	{path: "/etc/pki/ca-trust/source/anchors/zerven-local-ca.pem", updater: "update-ca-trust"},
 }
 
 // RunTrustLocalCA creates (or loads) the machine's unique local Root CA under
@@ -84,17 +96,14 @@ func runTrustLocalCAWith(goos string, isRoot bool, run commandRunner) (TrustResu
 			}
 		}
 		// 2. System CA bundle (Debian/Ubuntu or Fedora/RHEL/Arch)
-		if _, stErr := os.Stat("/usr/local/share/ca-certificates"); stErr == nil {
-			dst := "/usr/local/share/ca-certificates/zerven-local-ca.crt"
-			if copySystemCA(isRoot, run, ca.CertPath, dst, "update-ca-certificates") == nil {
-				res.StoreNotes = append(res.StoreNotes, "Linux system CA store (/usr/local/share/ca-certificates)")
-				installedAny = true
-			}
-		} else if _, stErr := os.Stat("/etc/pki/ca-trust/source/anchors"); stErr == nil {
-			dst := "/etc/pki/ca-trust/source/anchors/zerven-local-ca.pem"
-			if copySystemCA(isRoot, run, ca.CertPath, dst, "update-ca-trust") == nil {
-				res.StoreNotes = append(res.StoreNotes, "Linux system CA store (/etc/pki/ca-trust/source/anchors)")
-				installedAny = true
+		for _, anchor := range linuxSystemCAAnchors {
+			dir := filepath.Dir(anchor.path)
+			if _, stErr := os.Stat(dir); stErr == nil {
+				if copySystemCA(isRoot, run, ca.CertPath, anchor.path, anchor.updater) == nil {
+					res.StoreNotes = append(res.StoreNotes, fmt.Sprintf("Linux system CA store (%s)", dir))
+					installedAny = true
+				}
+				break
 			}
 		}
 		if !installedAny {
@@ -123,6 +132,49 @@ func copySystemCA(isRoot bool, run commandRunner, src, dst, updater string) erro
 	return err
 }
 
+func untrustLinuxSystemAnchors(isRoot bool, run commandRunner, fileExists func(string) bool, removeFile func(string) error) []string {
+	var errs []string
+	for _, anchor := range linuxSystemCAAnchors {
+		if !fileExists(anchor.path) {
+			continue
+		}
+		if isRoot {
+			if rmErr := removeFile(anchor.path); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+				errs = append(errs, fmt.Sprintf("remove %s: %v", anchor.path, rmErr))
+				continue
+			}
+			if out, uErr := run(anchor.updater); uErr != nil {
+				errs = append(errs, fmt.Sprintf("%s failed (%v): %s", anchor.updater, uErr, strings.TrimSpace(string(out))))
+			}
+		} else {
+			if out, sErr := run("sudo", "rm", "-f", anchor.path); sErr != nil {
+				errs = append(errs, fmt.Sprintf("sudo rm %s failed (%v): %s", anchor.path, sErr, strings.TrimSpace(string(out))))
+				continue
+			}
+			if out, uErr := run("sudo", anchor.updater); uErr != nil {
+				errs = append(errs, fmt.Sprintf("sudo %s failed (%v): %s", anchor.updater, uErr, strings.TrimSpace(string(out))))
+			}
+		}
+	}
+	return errs
+}
+
+func readCertCommonName(certPath string) (string, bool) {
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", false
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return "", false
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || cert.Subject.CommonName == "" {
+		return "", false
+	}
+	return cert.Subject.CommonName, true
+}
+
 // RunUntrustLocalCA removes the local `zerven` Root CA from the OS trust store
 // and deletes `~/.zerven/ca-cert.pem` and `~/.zerven/ca-key.pem`, returning an
 // error if trust-store removal or CA file deletion fails.
@@ -131,6 +183,13 @@ func RunUntrustLocalCA() (TrustResult, error) {
 }
 
 func runUntrustLocalCAWith(goos string, isRoot bool, run commandRunner) (TrustResult, error) {
+	return runUntrustLocalCAWithFS(goos, isRoot, run, func(p string) bool {
+		_, err := os.Stat(p)
+		return err == nil
+	}, os.Remove)
+}
+
+func runUntrustLocalCAWithFS(goos string, isRoot bool, run commandRunner, sysFileExists func(string) bool, sysRemove func(string) error) (TrustResult, error) {
 	dir, err := resolveCADir()
 	if err != nil {
 		return TrustResult{}, err
@@ -142,8 +201,8 @@ func runUntrustLocalCAWith(goos string, isRoot bool, run commandRunner) (TrustRe
 	if _, stErr := os.Stat(certPath); stErr == nil {
 		certOnDisk = true
 	}
-	if existing, lErr := loadCAFromDisk(certPath, keyPath); lErr == nil {
-		cn = existing.CommonName
+	if diskCN, ok := readCertCommonName(certPath); ok {
+		cn = diskCN
 	}
 
 	res := TrustResult{
@@ -184,21 +243,10 @@ func runUntrustLocalCAWith(goos string, isRoot bool, run commandRunner) (TrustRe
 				_, _ = run("certutil", "-d", "sql:"+nssDir, "-D", "-n", cn)
 			}
 		}
-		for _, p := range []string{"/usr/local/share/ca-certificates/zerven-local-ca.crt", "/etc/pki/ca-trust/source/anchors/zerven-local-ca.pem"} {
-			if _, stErr := os.Stat(p); stErr == nil {
-				if isRoot {
-					if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-						errs = append(errs, fmt.Sprintf("remove %s: %v", p, rmErr))
-					}
-					_, _ = run("update-ca-certificates")
-				} else {
-					if out, sErr := run("sudo", "rm", "-f", p); sErr != nil {
-						errs = append(errs, fmt.Sprintf("sudo rm %s failed (%v): %s", p, sErr, strings.TrimSpace(string(out))))
-					}
-				}
-			}
+		errs = append(errs, untrustLinuxSystemAnchors(isRoot, run, sysFileExists, sysRemove)...)
+		if len(errs) == 0 {
+			res.StoreNotes = append(res.StoreNotes, "removed from Linux trust store")
 		}
-		res.StoreNotes = append(res.StoreNotes, "removed from Linux trust store")
 	}
 
 	for _, p := range []string{certPath, keyPath} {

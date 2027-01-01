@@ -16,9 +16,14 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
+
+const localRootCAMaxLifetime = 825 * 24 * time.Hour
+
+var errUnsafeCAKeyPermissions = errors.New("unsafe local CA private key permissions")
 
 // EphemeralCertInfo summarizes the development certificate served by `-https`.
 // When `~/.zerven` (or `$ZERVEN_CA_DIR`) is writable, the leaf cert is minted
@@ -102,7 +107,7 @@ func generateRootCAInMemory() (*localCA, error) {
 			CommonName:   cn,
 		},
 		NotBefore:             now.Add(-1 * time.Hour),
-		NotAfter:              now.AddDate(10, 0, 0),
+		NotAfter:              now.Add(localRootCAMaxLifetime),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -129,6 +134,18 @@ func generateRootCAInMemory() (*localCA, error) {
 }
 
 func loadCAFromDisk(certPath, keyPath string) (*localCA, error) {
+	keyInfo, err := os.Lstat(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	if !keyInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", errUnsafeCAKeyPermissions, keyPath)
+	}
+	if runtime.GOOS != "windows" && keyInfo.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%w: %q has mode %04o (must not be group- or world-readable; fix with 'chmod 0600 %s')",
+			errUnsafeCAKeyPermissions, keyPath, keyInfo.Mode().Perm(), keyPath)
+	}
+
 	certPEM, err := os.ReadFile(certPath)
 	if err != nil {
 		return nil, err
@@ -175,8 +192,12 @@ func loadOrCreateLocalCA(requirePersist bool) (*localCA, error) {
 	if dirErr == nil {
 		certPath := filepath.Join(dir, "ca-cert.pem")
 		keyPath := filepath.Join(dir, "ca-key.pem")
-		if existing, err := loadCAFromDisk(certPath, keyPath); err == nil {
+		existing, loadErr := loadCAFromDisk(certPath, keyPath)
+		if loadErr == nil {
 			return existing, nil
+		}
+		if errors.Is(loadErr, errUnsafeCAKeyPermissions) {
+			return nil, loadErr
 		}
 
 		ca, genErr := generateRootCAInMemory()
