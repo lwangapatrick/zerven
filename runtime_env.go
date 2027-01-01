@@ -226,6 +226,20 @@ func injectHeadScript(rawHTML []byte, snippet string) []byte {
 //   - An in-memory injected `/index.html` with `<script>window.<global>=Object.freeze({...});</script>`
 //     inserted right before `</head>` (zero disk writes; `json.Marshal` escapes `<`, `>`, `&`).
 func BuildRuntimeEnvBundle(indexHTMLPath, globalVar string, envMap map[string]string) (jsAsset *InMemoryAsset, htmlAsset *InMemoryAsset, err error) {
+	var rawHTML []byte
+	var hasHTML bool
+	if indexHTMLPath != "" {
+		if b, readErr := os.ReadFile(indexHTMLPath); readErr == nil {
+			rawHTML = b
+			hasHTML = true
+		}
+	}
+	return BuildRuntimeEnvBundleFromHTML(rawHTML, hasHTML, globalVar, envMap)
+}
+
+// BuildRuntimeEnvBundleFromHTML builds the in-memory `/__env.js` and injected `/index.html`
+// assets directly from bytes read via an already-open `*os.Root` handle.
+func BuildRuntimeEnvBundleFromHTML(rawHTML []byte, hasHTML bool, globalVar string, envMap map[string]string) (jsAsset *InMemoryAsset, htmlAsset *InMemoryAsset, err error) {
 	if envMap == nil {
 		return nil, nil, nil
 	}
@@ -244,12 +258,10 @@ func BuildRuntimeEnvBundle(indexHTMLPath, globalVar string, envMap map[string]st
 	jsSnippet := fmt.Sprintf("window.%s=Object.freeze(%s);\n", globalVar, string(jsonBytes))
 	jsAsset = buildInMemoryAsset([]byte(jsSnippet), "text/javascript; charset=utf-8", "no-store")
 
-	if indexHTMLPath != "" {
-		if rawHTML, readErr := os.ReadFile(indexHTMLPath); readErr == nil {
-			inlineTag := "<script>" + strings.TrimSpace(jsSnippet) + "</script>"
-			injected := injectHeadScript(rawHTML, inlineTag)
-			htmlAsset = buildInMemoryAsset(injected, "text/html; charset=utf-8", "no-cache")
-		}
+	if hasHTML {
+		inlineTag := "<script>" + strings.TrimSpace(jsSnippet) + "</script>"
+		injected := injectHeadScript(rawHTML, inlineTag)
+		htmlAsset = buildInMemoryAsset(injected, "text/html; charset=utf-8", "no-cache")
 	}
 	return jsAsset, htmlAsset, nil
 }
