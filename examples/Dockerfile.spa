@@ -2,7 +2,7 @@
 # Compiles the SPA once, pre-compresses `.br` (lvl 11) + `.zst` (lvl 19) + `.gz` (lvl 9)
 # sidecars, and runs inside `FROM scratch` as non-root 65532:65532 with
 # `readOnlyRootFilesystem: true` and RAM-only `PUBLIC_*` runtime env injection!
-FROM ghcr.io/lwangapatrick/zerven:v2.0.1 AS zerven-bin
+FROM ghcr.io/lwangapatrick/zerven:v2.0.2 AS zerven-bin
 
 FROM node:24-alpine AS build-spa
 WORKDIR /app
