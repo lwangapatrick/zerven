@@ -513,6 +513,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 	}
 
 	clientID := ResolveClientIdentity(r, g.TrustProxy, g.TrustedNets)
+	setAccessIdentity(w, clientID.ClientIP, clientID.ForwardedHost, "")
 
 	// 1. Per-IP token-bucket rate limiter (keyed on canonical ClientIdentity.ClientIP)
 	if g.Limiter != nil {
@@ -531,13 +532,18 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 	consumedAuth := false
 	// 2. Pre-rewrite HTTP Basic Auth check against CanonicalPath
 	if g.AuthGuard != nil {
-		ok, matchedScope := g.AuthGuard.AuthorizeCanonical(r, cp)
-		if !ok {
-			writeBasicAuthChallenge(w, r, g.EnableCORS)
+		dec := g.AuthGuard.AuthorizeIngress(r, cp, clientID.ClientIP)
+		if !dec.Authorized {
+			if dec.TooManyRequests {
+				writeBasicAuthRateLimited(w, r, g.EnableCORS, dec.RetryAfterSecs)
+			} else {
+				writeBasicAuthChallenge(w, r, g.EnableCORS)
+			}
 			return nil, true
 		}
-		if matchedScope {
+		if dec.MatchedScope {
 			consumedAuth = true
+			setAccessIdentity(w, "", "", dec.User)
 		}
 	}
 
@@ -586,13 +592,20 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 
 			// Re-verify Basic Auth on the rewritten destination so public URLs can never rewrite into protected scopes unchecked.
 			if g.AuthGuard != nil {
-				ok, matchedScope := g.AuthGuard.AuthorizeCanonical(r, nextCP)
-				if !ok {
-					writeBasicAuthChallenge(w, r, g.EnableCORS)
+				dec := g.AuthGuard.AuthorizeIngress(r, nextCP, clientID.ClientIP)
+				if !dec.Authorized {
+					if dec.TooManyRequests {
+						writeBasicAuthRateLimited(w, r, g.EnableCORS, dec.RetryAfterSecs)
+					} else {
+						writeBasicAuthChallenge(w, r, g.EnableCORS)
+					}
 					return nil, true
 				}
-				if matchedScope {
+				if dec.MatchedScope {
 					consumedAuth = true
+					if dec.User != "" {
+						setAccessIdentity(w, "", "", dec.User)
+					}
 				}
 			}
 			cp = nextCP

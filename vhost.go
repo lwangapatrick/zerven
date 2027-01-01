@@ -61,6 +61,10 @@ func buildVHostRuntime(cfg Config) (*ServerRuntime, error) {
 	if err := checkConflictingTLSFlags(cfg); err != nil {
 		return nil, err
 	}
+	trustedNets, err := ParseTrustedProxyNets(cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
 
 	exact := make(map[string]*ServerRuntime, len(cfg.Sites))
 	wildcards := make(map[string]*ServerRuntime) // keyed by ".example.com"
@@ -142,7 +146,7 @@ func buildVHostRuntime(cfg Config) (*ServerRuntime, error) {
 		w.Header().Set("Cache-Control", "no-store")
 		setNote(w, "421-unconfigured-host")
 		http.Error(w, "421 misdirected request (unconfigured host)", http.StatusMisdirectedRequest)
-	}), cfg.Quiet, cfg.LogFormat)
+	}), cfg.Quiet, cfg.LogFormat, cfg.TrustProxy, trustedNets)
 
 	router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := normalizeHostHeader(r.Host)

@@ -18,6 +18,7 @@ type fileConfig struct {
 	RootDir           *string                `json:"root"`
 	SPAMode           *bool                  `json:"spa"`
 	DirListing        *bool                  `json:"list"`
+	AllowDotfiles     *bool                  `json:"dotfiles"`
 	EnableCompression *bool                  `json:"gzip"`
 	EnableCORS        *bool                  `json:"cors"`
 	Quiet             *bool                  `json:"quiet"`
@@ -58,6 +59,7 @@ func applyFieldsToConfig(file *fileConfig, explicit map[string]bool, cfg *Config
 	useFileValue(explicit["root"], &cfg.RootDir, file.RootDir)
 	useFileValue(explicit["spa"], &cfg.SPAMode, file.SPAMode)
 	useFileValue(explicit["list"], &cfg.DirListing, file.DirListing)
+	useFileValue(explicit["dotfiles"], &cfg.AllowDotfiles, file.AllowDotfiles)
 	useFileValue(explicit["gzip"], &cfg.EnableCompression, file.EnableCompression)
 	useFileValue(explicit["cors"], &cfg.EnableCORS, file.EnableCORS)
 	useFileValue(explicit["quiet"], &cfg.Quiet, file.Quiet)
@@ -144,6 +146,7 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 				return err
 			}
 			siteCfg := Config{
+				AllowDotfiles:         cfg.AllowDotfiles,
 				EnableCompression:     cfg.EnableCompression,
 				EnableCORS:            cfg.EnableCORS,
 				Quiet:                 cfg.Quiet,
