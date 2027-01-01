@@ -19,6 +19,7 @@ import (
 const (
 	defaultProxyMaxBodyBytes    int64 = 10 << 20 // 10 MiB secure default on reverse-proxied request bodies
 	proxyStreamWriteIdleTimeout       = 60 * time.Second
+	proxyStreamReadIdleTimeout        = 30 * time.Second
 	defaultPassiveDeadCooldown        = 10 * time.Second
 )
 
@@ -49,6 +50,8 @@ type UpstreamPool struct {
 	HealthPath            string
 	HealthInterval        time.Duration
 	PassiveCooldown       time.Duration // Cooldown after a genuine upstream error (defaults to 10s)
+	WriteIdleTimeout      time.Duration // Per-write sliding deadline (defaults to 60s)
+	ReadIdleTimeout       time.Duration // Per-read sliding deadline on proxied upload bodies (defaults to 30s)
 	DebugHeaders          bool
 	TrustProxy            bool
 	TrustedNets           []*net.IPNet
@@ -166,6 +169,39 @@ func (sw *slidingWriteDeadlineWriter) Unwrap() http.ResponseWriter {
 	return sw.ResponseWriter
 }
 
+func newSlidingWriteDeadlineWriter(w http.ResponseWriter, timeout time.Duration) http.ResponseWriter {
+	if timeout <= 0 {
+		return w
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+	return &slidingWriteDeadlineWriter{
+		ResponseWriter: w,
+		rc:             rc,
+		timeout:        timeout,
+	}
+}
+
+// slidingReadDeadlineBody extends the client connection's read deadline whenever an
+// incoming request body (such as a large proxied upload on a slow link) makes progress,
+// while still timing out genuinely stalled uploads after `timeout` of inactivity.
+type slidingReadDeadlineBody struct {
+	io.ReadCloser
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (sr *slidingReadDeadlineBody) Read(p []byte) (int, error) {
+	if sr.rc != nil && sr.timeout > 0 {
+		_ = sr.rc.SetReadDeadline(time.Now().Add(sr.timeout))
+	}
+	n, err := sr.ReadCloser.Read(p)
+	if n > 0 && sr.rc != nil && sr.timeout > 0 {
+		_ = sr.rc.SetReadDeadline(time.Now().Add(sr.timeout))
+	}
+	return n, err
+}
+
 func newPooledUpstreamTransport() *http.Transport {
 	// Intentionally omits `http.ProxyFromEnvironment` so stray ambient HTTP_PROXY
 	// variables on a VM never intercept internal `127.0.0.1` backend traffic.
@@ -274,6 +310,20 @@ func (p *UpstreamPool) effectivePassiveCooldown() time.Duration {
 		return p.PassiveCooldown
 	}
 	return defaultPassiveDeadCooldown
+}
+
+func (p *UpstreamPool) effectiveWriteIdleTimeout() time.Duration {
+	if p.WriteIdleTimeout > 0 {
+		return p.WriteIdleTimeout
+	}
+	return proxyStreamWriteIdleTimeout
+}
+
+func (p *UpstreamPool) effectiveReadIdleTimeout() time.Duration {
+	if p.ReadIdleTimeout > 0 {
+		return p.ReadIdleTimeout
+	}
+	return proxyStreamReadIdleTimeout
 }
 
 func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, stripPrefix bool, extraOpts ...func(*UpstreamPool)) (*UpstreamPool, error) {
@@ -564,36 +614,39 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *IngressRequest) 
 	// before any response byte is written.
 	bodyless := r.ContentLength == 0 && len(r.TransferEncoding) == 0
 
+	upgrade := isWebSocketUpgradeRequest(r)
+	rc := http.NewResponseController(w)
+
 	var clientBodyFailed atomic.Bool
 	bodyCap := p.effectiveMaxBodyBytes()
-	if bodyCap > 0 {
-		if r.ContentLength > bodyCap {
-			setNote(w, "413-max-body")
-			http.Error(w, "413 request entity too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		if r.Body != nil && r.Body != http.NoBody {
-			r.Body = http.MaxBytesReader(w, r.Body, bodyCap)
-		}
+	if bodyCap > 0 && r.ContentLength > bodyCap {
+		setNote(w, "413-max-body")
+		http.Error(w, "413 request entity too large", http.StatusRequestEntityTooLarge)
+		return
 	}
 	if r.Body != nil && r.Body != http.NoBody {
+		if !upgrade {
+			readIdle := p.effectiveReadIdleTimeout()
+			_ = rc.SetReadDeadline(time.Now().Add(readIdle))
+			r.Body = &slidingReadDeadlineBody{
+				ReadCloser: r.Body,
+				rc:         rc,
+				timeout:    readIdle,
+			}
+		}
+		if bodyCap > 0 {
+			r.Body = http.MaxBytesReader(w, r.Body, bodyCap)
+		}
 		r.Body = &clientBodyErrorTracker{ReadCloser: r.Body, failed: &clientBodyFailed}
 	}
 
-	upgrade := isWebSocketUpgradeRequest(r)
-	rc := http.NewResponseController(w)
 	outW := w
 	if upgrade {
 		// Hijacked WebSocket connections manage their own bidirectional framing.
 		_ = rc.SetWriteDeadline(time.Time{})
 		_ = rc.SetReadDeadline(time.Time{})
 	} else {
-		_ = rc.SetWriteDeadline(time.Now().Add(proxyStreamWriteIdleTimeout))
-		outW = &slidingWriteDeadlineWriter{
-			ResponseWriter: w,
-			rc:             rc,
-			timeout:        proxyStreamWriteIdleTimeout,
-		}
+		outW = newSlidingWriteDeadlineWriter(w, p.effectiveWriteIdleTimeout())
 	}
 
 	baseCtx := context.WithValue(r.Context(), ingressContextKey{}, ing)
