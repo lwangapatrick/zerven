@@ -399,10 +399,12 @@ func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool) *upstreamNode {
 	if total == 0 {
 		return nil
 	}
+	start := int(p.rrCounter.Add(1)-1) % total
 	if p.Strategy == "least-conn" {
 		var best *upstreamNode
 		var bestLoad int64
-		for _, n := range p.nodes {
+		for i := 0; i < total; i++ {
+			n := p.nodes[(start+i)%total]
 			if excluded[n] || !n.alive.Load() {
 				continue
 			}
@@ -415,7 +417,6 @@ func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool) *upstreamNode {
 		return best
 	}
 
-	start := int(p.rrCounter.Add(1)-1) % total
 	for i := 0; i < total; i++ {
 		cand := p.nodes[(start+i)%total]
 		if !excluded[cand] && cand.alive.Load() {
@@ -448,8 +449,11 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ServeIngress proxies a front-door-admitted `*IngressRequest` across the upstream pool.
 func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *IngressRequest) {
 	r := ing.Raw
-	// Safe passive failover applies strictly to bodyless idempotent requests (excluding chunked/unknown-length bodies) before any response byte is written.
-	bodyless := r.ContentLength == 0 && (r.Body == nil || r.Body == http.NoBody) && len(r.TransferEncoding) == 0
+	// Safe passive failover applies strictly to bodyless idempotent requests (excluding chunked
+	// or unknown-length HTTP/1.1 & HTTP/2 streams where Go net/http sets ContentLength == -1)
+	// before any response byte is written. Note: over HTTP/2 (`h2`), Go net/http populates a non-nil
+	// `http2requestBody` (not `http.NoBody`) even when `END_STREAM` is set and `ContentLength == 0`.
+	bodyless := r.ContentLength == 0 && len(r.TransferEncoding) == 0
 
 	bodyCap := p.effectiveMaxBodyBytes()
 	if bodyCap > 0 {
