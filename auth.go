@@ -24,7 +24,8 @@ const (
 	pbkdf2Prefix        = "$pbkdf2-sha256$"
 	authCacheMaxEntries = 1024
 	authCacheTTL        = 5 * time.Minute
-	authVerifyWaitLimit = 2 * time.Second
+	authVerifyMaxQueue  = 128
+	authVerifyWaitLimit = 10 * time.Second
 )
 
 // pbkdf2SHA256 implements RFC 2898 / RFC 8018 PBKDF2-HMAC-SHA256 in 100% pure Go
@@ -117,6 +118,7 @@ type basicAuthScope struct {
 // under unauthenticated credential-stuffing bursts.
 type BasicAuthGuard struct {
 	scopes    []basicAuthScope
+	queueSem  chan struct{}
 	verifySem chan struct{}
 
 	mu    sync.RWMutex
@@ -181,7 +183,8 @@ func ParseBasicAuthGuard(specs []string) (*BasicAuthGuard, error) {
 	}
 	return &BasicAuthGuard{
 		scopes:    scopes,
-		verifySem: make(chan struct{}, 8),
+		queueSem:  make(chan struct{}, authVerifyMaxQueue),
+		verifySem: make(chan struct{}, 4),
 		cache:     make(map[[32]byte]int64),
 	}, nil
 }
@@ -301,7 +304,15 @@ func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 		return false
 	}
 
-	// Gate concurrent uncached PBKDF2 evaluations with a bounded wait so excess unauthenticated bursts fail closed.
+	// Hard cap on queued uncached verifications so credential-stuffing floods fail closed immediately without unbounded goroutine buildup.
+	select {
+	case g.queueSem <- struct{}{}:
+		defer func() { <-g.queueSem }()
+	default:
+		return false
+	}
+
+	// Gate concurrent uncached PBKDF2 evaluations and re-check cache once acquired so parallel browser asset loads share the first verification.
 	waitTimer := time.NewTimer(authVerifyWaitLimit)
 	defer waitTimer.Stop()
 	select {
@@ -311,6 +322,14 @@ func (g *BasicAuthGuard) AuthorizePath(r *http.Request, checkPath string) bool {
 		return false
 	case <-r.Context().Done():
 		return false
+	}
+
+	nowNano = time.Now().UnixNano()
+	g.mu.RLock()
+	expNano, hit = g.cache[cacheKey]
+	g.mu.RUnlock()
+	if hit && nowNano < expNano {
+		return true
 	}
 
 	authorized := false
