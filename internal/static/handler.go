@@ -1,0 +1,255 @@
+package static
+
+import (
+	"fmt"
+	"html"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lwangapatrick/zerven/v2/internal/httpx"
+	"github.com/lwangapatrick/zerven/v2/internal/ingress"
+)
+
+const (
+	maxRangeHeaderLen = 512
+	maxRangeSpecCount = 16
+)
+
+// ServeOptions configures static file serving behavior.
+type ServeOptions struct {
+	EnableCORS             bool
+	EnableCompression      bool
+	AllowDotfiles          bool
+	StreamWriteIdleTimeout time.Duration
+}
+
+// IsNonHTMLStaticAssetPath reports whether cp ends in a known non-HTML static asset extension.
+func IsNonHTMLStaticAssetPath(cp ingress.CanonicalPath) bool {
+	ext := strings.ToLower(path.Ext(cp.Clean()))
+	return httpx.IsKnownNonHTMLAssetExt(ext)
+}
+
+func hasNoSymlinkComponentsInRoot(staticRoot *os.Root, rel string) bool {
+	if staticRoot == nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	prefix := ""
+	for _, comp := range strings.Split(rel, "/") {
+		if comp == "" || comp == "." {
+			continue
+		}
+		if prefix == "" {
+			prefix = comp
+		} else {
+			prefix = prefix + "/" + comp
+		}
+		lfi, err := staticRoot.Lstat(prefix)
+		if err != nil || lfi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// OpenWithinRoot opens cp once through staticRoot (*os.Root) and returns the open *os.File,
+// its root-relative `/`-separated name, and f.Stat() FileInfo from that exact descriptor.
+// On ok == true, the caller owns f and must close it.
+func OpenWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPath) (*os.File, string, fs.FileInfo, bool) {
+	if staticRoot == nil {
+		return nil, "", nil, false
+	}
+	relClean := cp.Clean()
+	if IsSidecarPath(relClean) {
+		return nil, "", nil, false
+	}
+	rel := "."
+	if relClean != "/" {
+		rel = strings.TrimPrefix(relClean, "/")
+	}
+	if !hasNoSymlinkComponentsInRoot(staticRoot, rel) {
+		return nil, "", nil, false
+	}
+	if RootNeedsExactNamesInRoot(staticRoot, rootKey) && !HasExactOnDiskNamesInRoot(staticRoot, rootKey, rel) {
+		return nil, "", nil, false
+	}
+	f, err := staticRoot.Open(rel)
+	if err != nil {
+		return nil, "", nil, false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", nil, false
+	}
+	return f, rel, fi, true
+}
+
+// OpenRegularFileWithinRoot opens cp via OpenWithinRoot and verifies it is a regular file.
+func OpenRegularFileWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPath) (*os.File, string, fs.FileInfo, bool) {
+	f, rel, fi, ok := OpenWithinRoot(staticRoot, rootKey, cp)
+	if !ok {
+		return nil, "", nil, false
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, "", nil, false
+	}
+	return f, rel, fi, true
+}
+
+// RenderDirectoryListing renders an HTML directory listing directly from the already-open dirFile.
+func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.File, cp ingress.CanonicalPath, enableCORS, allowDotfiles bool) {
+	cleanPath := cp.Clean()
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		httpx.WriteNotFound(w, r, enableCORS)
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir() != entries[j].IsDir() {
+			return entries[i].IsDir()
+		}
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	httpx.SetSecurityHeaders(w.Header(), r, enableCORS)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	httpx.SetNote(w, "dir-list")
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	escapedTitle := html.EscapeString(cleanPath)
+	_, _ = fmt.Fprintf(w, "<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of %s</title>", escapedTitle)
+	_, _ = io.WriteString(w, "<style>body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:820px;margin:2rem auto;padding:0 1rem;color:#111}a{text-decoration:none;color:#0969da}a:hover{text-decoration:underline}li{padding:4px 0;display:flex;justify-content:space-between;border-bottom:1px solid #eee}</style></head><body>")
+	_, _ = fmt.Fprintf(w, "<h2>Index of %s</h2><ul>", escapedTitle)
+	if cleanPath != "/" {
+		parent := path.Dir(strings.TrimSuffix(cleanPath, "/"))
+		if !strings.HasSuffix(parent, "/") {
+			parent += "/"
+		}
+		_, _ = fmt.Fprintf(w, "<li><a href=\"%s\">../</a><span>dir</span></li>", html.EscapeString(parent))
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if IsSidecarPath("/" + name) {
+			continue
+		}
+		if !allowDotfiles && strings.HasPrefix(name, ".") && (cleanPath != "/" || name != ".well-known") {
+			continue
+		}
+		display := name
+		sizeLabel := ""
+		if e.IsDir() {
+			display += "/"
+			sizeLabel = "dir"
+		} else if info, err := e.Info(); err == nil {
+			sizeLabel = fmt.Sprintf("%d B", info.Size())
+		}
+		href := path.Join(cleanPath, name)
+		if e.IsDir() && !strings.HasSuffix(href, "/") {
+			href += "/"
+		}
+		_, _ = fmt.Fprintf(w, "<li><a href=\"%s\">%s</a><span>%s</span></li>", html.EscapeString(href), html.EscapeString(display), sizeLabel)
+	}
+	_, _ = io.WriteString(w, "</ul></body></html>\n")
+}
+
+// ServeStaticFile serves rawFile (opened via staticRoot) with ETag, precompressed sidecar negotiation,
+// pooled live gzip fallback, multi-Range DoS cap, and sliding per-write deadlines.
+func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root, rawFile *os.File, relPath string, fi fs.FileInfo, cacheControl string, opts ServeOptions) {
+	h := w.Header()
+	httpx.SetSecurityHeaders(h, r, opts.EnableCORS)
+	h.Set("Content-Type", httpx.MIMEForPath(relPath))
+	if cacheControl != "" {
+		h.Set("Cache-Control", cacheControl)
+	}
+
+	compressible := opts.EnableCompression && httpx.IsCompressibleExt(relPath)
+	if compressible {
+		h.Add("Vary", "Accept-Encoding")
+	}
+
+	etag := fmt.Sprintf(`W/"%x-%x"`, fi.ModTime().UnixNano(), fi.Size())
+	h.Set("ETag", etag)
+	if httpx.ETagMatches(r.Header.Get("If-None-Match"), etag) {
+		httpx.SetNote(w, "304-etag")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	writeIdle := opts.StreamWriteIdleTimeout
+	if writeIdle <= 0 {
+		writeIdle = httpx.DefaultWriteIdleTimeout
+	}
+	outW := httpx.NewSlidingWriteDeadlineWriter(w, writeIdle)
+
+	if compressible {
+		candidates := AcceptedEncodings(r)
+		gzipAccepted := false
+		for _, cand := range candidates {
+			if cand.Name == "gzip" {
+				gzipAccepted = true
+			}
+			if staticRoot != nil {
+				scRel := relPath + cand.Ext
+				if lfi, err := staticRoot.Lstat(scRel); err == nil && lfi.Mode().IsRegular() {
+					if scFile, err := staticRoot.Open(scRel); err == nil {
+						scInfo, stErr := scFile.Stat()
+						if stErr == nil && scInfo.Mode().IsRegular() {
+							h.Set("Content-Encoding", cand.Name)
+							h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
+							h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
+							httpx.SetNote(w, cand.Name+"-sidecar")
+							outW.WriteHeader(http.StatusOK)
+							if r.Method != http.MethodHead {
+								_, _ = io.Copy(outW, scFile)
+							}
+							_ = scFile.Close()
+							return
+						}
+						_ = scFile.Close()
+					}
+				}
+			}
+		}
+
+		if gzipAccepted && fi.Size() >= MinGzipBytes {
+			h.Set("Content-Encoding", "gzip")
+			h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
+			httpx.SetNote(w, "gzip-live")
+			outW.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodHead {
+				return
+			}
+			_ = StreamLiveGzip(outW, rawFile)
+			return
+		}
+	}
+
+	if rng := r.Header.Get("Range"); rng != "" {
+		if len(rng) > maxRangeHeaderLen || strings.Count(rng, ",") > maxRangeSpecCount {
+			httpx.SetNote(w, "416-range-cap")
+			h.Set("Content-Range", fmt.Sprintf("bytes */%d", fi.Size()))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		httpx.SetNote(w, "range")
+	} else {
+		httpx.SetNote(w, "raw")
+	}
+
+	http.ServeContent(outW, r, fi.Name(), fi.ModTime(), rawFile)
+}

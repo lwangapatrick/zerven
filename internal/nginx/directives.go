@@ -1,0 +1,771 @@
+package nginx
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, httpDefaults exportedJSONConfig) (sv nginxServerIR, isHTTPSRedirectStub bool) {
+	sv.listenerKeys = make(map[string]bool)
+	sv.tlsCertItemIdx = -1
+	sv.tlsKeyItemIdx = -1
+	sv.file = sb.File
+	sv.line = sb.Line
+
+	if isPurePort80HTTPSRedirectStub(sb.Block) {
+		auditPort80RedirectStubTree(res, sb)
+		return sv, true
+	}
+
+	// Inherit HTTP-level `root` and `quiet` immediately; TLS certificates are resolved
+	// below ONLY after inspecting the server's parsed `listen` directives so plain
+	// `listen 80;` blocks never accidentally inherit `tls-cert` and boot HTTPS on port 80!
+	sv.cfg.Root = httpDefaults.Root
+	sv.cfg.Quiet = httpDefaults.Quiet
+
+	sv.serverItemIdx = len(res.Items)
+	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConverted, "virtual-host", "parsed server block")
+	for _, st := range sb.Block {
+		if len(st.Args) == 0 {
+			continue
+		}
+		switch st.Args[0] {
+		case "server_name":
+			if st.Block != nil {
+				auditManualSubtree(res, st, "unexpected block on server_name", "nested directive")
+				continue
+			}
+			sv.serverNameFile, sv.serverNameLine = st.File, st.Line
+			for _, h := range st.Args[1:] {
+				sv.hosts = append(sv.hosts, strings.TrimSpace(h))
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, strings.Join(sv.hosts, ","), "mapped server_name to virtual host")
+		case "location":
+			auditLocationBlock(res, st, &sv.cfg, upstreams, &sv)
+		default:
+			auditCommonDirective(res, st, &sv.cfg, "/", upstreams, &sv)
+		}
+	}
+
+	for _, ln := range sv.listeners {
+		sv.listenerKeys[ln.tupleKey()] = true
+		if ln.hasSSL {
+			sv.hasSSLListener = true
+		}
+		if ln.hasDefaultServer {
+			sv.hasDefaultServer = true
+		}
+	}
+
+	if len(sv.listeners) > 0 && !sv.hasSSLListener {
+		// Server explicitly listens only on plain HTTP (no `ssl` parameter on any `listen` line).
+		// Do NOT attach `tls-cert` / `tls-key`, and flag any explicit server-level `ssl_certificate` as MANUAL REVIEW!
+		sv.cfg.TLSCert = ""
+		sv.cfg.TLSKey = ""
+		if sv.explicitTLSCert != "" && sv.tlsCertItemIdx >= 0 {
+			upgradeItemToManualReview(res, sv.tlsCertItemIdx,
+				"ssl_certificate configured on plain HTTP server without 'listen ... ssl' — add 'ssl' to listen or remove certificate so port does not switch to HTTPS")
+		}
+		if sv.explicitTLSKey != "" && sv.tlsKeyItemIdx >= 0 {
+			upgradeItemToManualReview(res, sv.tlsKeyItemIdx,
+				"ssl_certificate_key configured on plain HTTP server without 'listen ... ssl' — add 'ssl' to listen or remove key")
+		}
+	} else {
+		cert := sv.explicitTLSCert
+		if cert == "" {
+			cert = httpDefaults.TLSCert
+		}
+		key := sv.explicitTLSKey
+		if key == "" {
+			key = httpDefaults.TLSKey
+		}
+		sv.cfg.TLSCert = cert
+		sv.cfg.TLSKey = key
+		if (cert == "") != (key == "") {
+			idx := sv.tlsCertItemIdx
+			if idx < 0 {
+				idx = sv.tlsKeyItemIdx
+			}
+			if idx < 0 {
+				idx = sv.serverItemIdx
+			}
+			upgradeItemToManualReview(res, idx,
+				"ssl_certificate and ssl_certificate_key must both be provided together")
+		}
+		if len(sv.listeners) == 0 {
+			if cert != "" && key != "" {
+				sv.listenerKeys["*:443+ssl"] = true
+				sv.hasSSLListener = true
+			} else {
+				sv.listenerKeys["*:80+plain"] = true
+			}
+		}
+	}
+
+	return sv, false
+}
+
+func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
+	hasHTTPSReturn := false
+	for _, st := range stmts {
+		if len(st.Args) == 0 {
+			continue
+		}
+		switch st.Args[0] {
+		case "listen":
+			for _, a := range st.Args[1:] {
+				if a == "ssl" || a == "quic" || strings.HasPrefix(a, "unix:") {
+					return false
+				}
+			}
+			host, port := parseListenHostPort(st.Args[1:])
+			if port != "" && port != "80" {
+				return false
+			}
+			if host != "" && host != "*" && host != "0.0.0.0" && host != "::" && host != "[::]" {
+				return false
+			}
+		case "server_name":
+			if st.Block != nil {
+				return false
+			}
+		case "return":
+			if st.Block != nil {
+				return false
+			}
+			if len(st.Args) >= 3 && (st.Args[1] == "301" || st.Args[1] == "302" || st.Args[1] == "307" || st.Args[1] == "308") && strings.HasPrefix(st.Args[2], "https://") {
+				hasHTTPSReturn = true
+			} else if len(st.Args) == 2 && st.Args[1] == "404" {
+				// Certbot appends `return 404; # managed by Certbot` after `if ($host = ...) { return 301 https://...; }`
+			} else {
+				return false
+			}
+		case "if":
+			// Only accept Certbot's `if ($host = <domain>) { return 301 https://...; }` check.
+			if len(st.Block) == 0 || !strings.Contains(strings.Join(st.Args[1:], " "), "$host") {
+				return false
+			}
+			for _, inner := range st.Block {
+				if inner.Block != nil {
+					return false
+				}
+				if len(inner.Args) >= 3 && inner.Args[0] == "return" &&
+					(inner.Args[1] == "301" || inner.Args[1] == "302" || inner.Args[1] == "307" || inner.Args[1] == "308") &&
+					strings.HasPrefix(inner.Args[2], "https://") {
+					hasHTTPSReturn = true
+				} else {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return hasHTTPSReturn
+}
+
+func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream, sv *nginxServerIR) {
+	locPrefix, locMod := parseLocationHeader(locStmt.Args[1:])
+	if locPrefix == "" || locStmt.Block == nil {
+		auditManualSubtree(res, locStmt, "malformed location block", "child directive inside malformed location block")
+		return
+	}
+	if strings.HasPrefix(locPrefix, "@") {
+		auditManualSubtree(res, locStmt,
+			fmt.Sprintf("named internal location %q has no zerven equivalent", locPrefix),
+			fmt.Sprintf("child directive inside named location %q requires manual migration", locPrefix))
+		return
+	}
+	if locMod == "~" || locMod == "~*" {
+		auditManualSubtree(res, locStmt,
+			fmt.Sprintf("regex location %q (%s) cannot be translated safely without human review (zerven matches prefix locations + RE2 rewrites)", locPrefix, locMod),
+			fmt.Sprintf("child directive inside regex location %q requires manual migration", locPrefix))
+		return
+	}
+	if locMod == "=" {
+		res.addItem(locStmt.File, locStmt.Line, locStmt.Args, NginxStatusConvertedWithDiff, locPrefix,
+			"NGINX exact-match ('location =') evaluated inside prefix/rewrite model — verify route precedence if prefixes overlap")
+	} else {
+		res.addItem(locStmt.File, locStmt.Line, locStmt.Args, NginxStatusConverted, locPrefix, "parsed prefix location block")
+	}
+	for _, lst := range locStmt.Block {
+		if len(lst.Args) == 0 {
+			continue
+		}
+		if lst.Args[0] == "location" {
+			auditLocationBlock(res, lst, cfg, upstreams, sv)
+			continue
+		}
+		auditCommonDirective(res, lst, cfg, locPrefix, upstreams, sv)
+	}
+}
+
+func parseListenHostPort(args []string) (host, port string) {
+	if len(args) == 0 {
+		return "", ""
+	}
+	first := strings.TrimSpace(args[0])
+	if strings.HasPrefix(first, "unix:") {
+		return first, ""
+	}
+	if strings.HasPrefix(first, "[") {
+		if h, p, err := net.SplitHostPort(first); err == nil {
+			return "[" + h + "]", p
+		}
+		return first, ""
+	}
+	if strings.Contains(first, ":") {
+		if h, p, err := net.SplitHostPort(first); err == nil {
+			return h, p
+		}
+	}
+	if _, err := strconv.Atoi(first); err == nil {
+		return "*", first
+	}
+	return first, ""
+}
+
+func auditListenDirective(res *NginxImportResult, st nginxStmt, sv *nginxServerIR) {
+	if len(st.Args) < 2 {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed listen directive")
+		return
+	}
+	if strings.HasPrefix(st.Args[1], "unix:") {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("Unix domain socket listener %q is not supported by zerven TCP listener", st.Args[1]))
+		return
+	}
+	hasDefaultServer := false
+	hasSSL := false
+	for _, a := range st.Args[1:] {
+		if a == "quic" || strings.Contains(a, "http3") {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "HTTP/3 QUIC listener is not supported in Go stdlib net/http (HTTP/1.1 & HTTP/2 only)")
+			return
+		}
+		if a == "proxy_protocol" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "PROXY protocol listener framing is not supported by zerven")
+			return
+		}
+		if a == "ssl" {
+			hasSSL = true
+		}
+		if a == "default_server" || a == "default" {
+			hasDefaultServer = true
+		}
+	}
+	host, port := parseListenHostPort(st.Args[1:])
+	if port == "" {
+		if hasSSL {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	nonWildcardHost := host != "" && host != "*" && host != "0.0.0.0" && host != "::" && host != "[::]"
+	bindScope := "*"
+	if nonWildcardHost {
+		bindScope = strings.ToLower(host)
+	}
+	modeTag := "plain"
+	if hasSSL {
+		modeTag = "ssl"
+	}
+
+	itemIdx := len(res.Items)
+	if sv != nil {
+		sv.listeners = append(sv.listeners, nginxListenerIR{
+			bindScope:        bindScope,
+			port:             port,
+			hasSSL:           hasSSL,
+			hasDefaultServer: hasDefaultServer,
+			itemIdx:          itemIdx,
+		})
+	}
+
+	// Never silently infer TLS from port 443 when `ssl` is omitted in NGINX!
+	if port == "443" && !hasSSL {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, ":443",
+			"listen on port 443 without 'ssl' serves plain HTTP in NGINX — add 'ssl' explicitly or confirm plain-HTTP intent manually")
+		return
+	}
+	if nonWildcardHost {
+		targetAddr := net.JoinHostPort(strings.Trim(host, "[]"), port)
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("-addr %s", targetAddr),
+			fmt.Sprintf("interface-specific bind address %q is not stored in zerven.json — pass '-addr %s' (or systemd ExecStart -addr) to preserve bind scope", host, targetAddr))
+		return
+	}
+	if hasDefaultServer {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf(":%s", port),
+			"default_server catch-all semantics differ: when named 'sites' are configured without a top-level root/proxy, zerven returns 421 Misdirected Request for unknown Host headers")
+		return
+	}
+	target := ":" + port
+	res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, target,
+		fmt.Sprintf("listener (%s, %s) is selected via '-addr %s' or systemd ExecStart rather than zerven.json", target, modeTag, target))
+}
+
+func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream, sv *nginxServerIR) {
+	if len(st.Args) == 0 {
+		return
+	}
+	name := st.Args[0]
+
+	if name == "if" {
+		auditManualSubtree(res, st,
+			"NGINX 'if (...)' conditional block has subtle side effects and no declarative zerven equivalent — translate intent manually",
+			"directive inside NGINX 'if (...)' block requires manual migration")
+		return
+	}
+	if strings.Contains(name, "_by_lua") || strings.HasPrefix(name, "lua_") || strings.HasPrefix(name, "js_") || strings.HasPrefix(name, "perl") {
+		auditManualSubtree(res, st,
+			fmt.Sprintf("embedded scripting directive %q (Lua/njs/Perl) cannot be translated declaratively", name),
+			"directive inside embedded scripting block")
+		return
+	}
+	if st.Block != nil {
+		auditManualSubtree(res, st,
+			fmt.Sprintf("unrecognized block directive %q — flagged so no nested behaviour is silently dropped", name),
+			fmt.Sprintf("child directive inside unrecognized block %q", name))
+		return
+	}
+
+	if strings.HasPrefix(name, "fastcgi_") || strings.HasPrefix(name, "uwsgi_") || strings.HasPrefix(name, "scgi_") || strings.HasPrefix(name, "grpc_") {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("%q requires an HTTP upstream adapter (zerven proxies HTTP/1.1, HTTP/2, WebSocket & SSE, not FastCGI/uWSGI/gRPC)", name))
+		return
+	}
+	if strings.HasPrefix(name, "proxy_cache") {
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("upstream response caching directive %q has no zerven equivalent — stale or private cache semantics require human decision", name))
+		return
+	}
+
+	switch name {
+	case "listen":
+		auditListenDirective(res, st, sv)
+
+	case "root":
+		if cfg != nil && len(st.Args) >= 2 && (locPrefix == "/" || cfg.Root == "") {
+			cfg.Root = st.Args[1]
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("root=%q", cfg.Root), "static document root")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+				fmt.Sprintf("per-location root override inside %q has no per-path root field in zerven.json", locPrefix))
+		}
+
+	case "alias":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"NGINX 'alias' path remapping differs from 'root' and requires manual directory/rewrite layout review")
+
+	case "index":
+		onlyHTML := true
+		for _, idx := range st.Args[1:] {
+			if idx != "index.html" && idx != "index.htm" {
+				onlyHTML = false
+			}
+		}
+		if onlyHTML {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "zerven resolves index.html automatically")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "non-HTML index file (e.g. index.php) is not served automatically by zerven")
+		}
+
+	case "autoindex":
+		if cfg != nil && len(st.Args) >= 2 && st.Args[1] == "on" && locPrefix == "/" {
+			cfg.List = true
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "list=true", "enabled HTML directory listing")
+		} else if len(st.Args) >= 2 && st.Args[1] == "off" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "directory listing is disabled by default in zerven")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "per-subpath autoindex toggle is global per site in zerven")
+		}
+
+	case "gzip":
+		if cfg != nil && len(st.Args) >= 2 && st.Args[1] == "off" {
+			f := false
+			cfg.Gzip = &f
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "gzip=false", "disabled response compression for site")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip=true",
+				"zerven enables pooled gzip + .br/.zst/.gz sidecar serving by default")
+		}
+
+	case "gzip_types", "gzip_min_length", "gzip_vary", "gzip_proxied", "gzip_comp_level":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "gzip",
+			"zerven uses built-in compressible MIME types (>= 1 KB) and pre-compressed sidecars")
+
+	case "ssl_certificate":
+		if cfg != nil && len(st.Args) >= 2 {
+			if sv != nil {
+				sv.explicitTLSCert = st.Args[1]
+				sv.tlsCertItemIdx = len(res.Items)
+			} else {
+				cfg.TLSCert = st.Args[1]
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-cert=%q", st.Args[1]),
+				"zerven reloads renewed PEM files on mtime/size change (or via systemd LoadCredential + restart hook when keys are root-only)")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed ssl_certificate directive")
+		}
+
+	case "ssl_certificate_key":
+		if cfg != nil && len(st.Args) >= 2 {
+			if sv != nil {
+				sv.explicitTLSKey = st.Args[1]
+				sv.tlsKeyItemIdx = len(res.Items)
+			} else {
+				cfg.TLSKey = st.Args[1]
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("tls-key=%q", st.Args[1]),
+				"paired TLS private key (use 'zerven service -config ...' for LoadCredential access to 0600 root-owned Certbot keys)")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed ssl_certificate_key directive")
+		}
+
+	case "ssl_protocols", "ssl_prefer_server_ciphers", "ssl_session_cache", "ssl_session_timeout", "ssl_session_tickets", "ssl_ciphers", "ssl_dhparam":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "TLS 1.2/1.3",
+			"policy difference: Go crypto/tls enforces modern ECDHE TLS 1.2 & TLS 1.3 cipher suites automatically and ignores custom OpenSSL cipher strings/DH params; verify if strict cipher pinning is required")
+
+	case "ssl_stapling", "ssl_stapling_verify", "ssl_trusted_certificate":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("custom TLS staple/trust directive %q is not configurable in zerven.json — confirm Go stdlib TLS defaults meet compliance needs", name))
+
+	case "ssl_verify_client", "ssl_client_certificate":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"mTLS client-certificate authentication is not built into zerven — terminate mTLS at your edge proxy")
+
+	case "try_files":
+		if cfg != nil && slicesContainsIndexFallback(st.Args[1:]) {
+			cfg.SPA = true
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "spa=true",
+				"enabled SPA fallback to /index.html with strict 404 on missing static assets (.js, .css, .ico, /assets/*)")
+		} else if isStrict404TryFiles(st.Args[1:]) {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "strict-404",
+				"strict 404 on missing files is zerven's default static behaviour")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+				"custom try_files fallback chain (non-index.html target) requires manual review")
+		}
+
+	case "limit_req":
+		if cfg != nil {
+			if b := extractBurstArg(st.Args[1:]); b > 0 {
+				if b > cfg.Burst {
+					cfg.Burst = b
+				}
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("burst=%d", b),
+					"mapped burst allowance to site-wide per-IP token bucket (nodelay/delay queue & per-location zone semantics differ from NGINX)")
+				return
+			}
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "rate",
+			"uses site-wide per-IP token-bucket rate limit from limit_req_zone")
+
+	case "limit_conn":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"concurrent per-IP connection cap (limit_conn) has no zerven equivalent")
+
+	case "rewrite":
+		if cfg != nil {
+			if rule, ambiguous := convertNginxRewrite(st.Args[1:]); !ambiguous && rule != "" {
+				cfg.Rewrite = append(cfg.Rewrite, rule)
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("rewrite=%q", rule), "translated regex rewrite rule")
+				return
+			}
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"ambiguous or flag-dependent rewrite rule — verify capture groups and ordering manually")
+
+	case "return":
+		if cfg != nil && locPrefix != "/" && !strings.ContainsAny(locPrefix, "$()*+?[]") && len(st.Args) >= 3 &&
+			(st.Args[1] == "301" || st.Args[1] == "302" || st.Args[1] == "307" || st.Args[1] == "308") &&
+			!strings.Contains(st.Args[2], "$") {
+			rule := fmt.Sprintf("^%s$=%s:%s", locPrefix, st.Args[2], st.Args[1])
+			cfg.Rewrite = append(cfg.Rewrite, rule)
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("rewrite=%q", rule), "translated static redirect return")
+			return
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"NGINX 'return' directive (custom status body or dynamic $variable redirect) requires manual decision")
+
+	case "proxy_pass":
+		if cfg == nil || len(st.Args) < 2 {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "malformed proxy_pass directive")
+			return
+		}
+		pRule, failReason := convertProxyPass(locPrefix, st.Args[1], upstreams)
+		if failReason != "" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", failReason)
+			return
+		}
+		cfg.Proxy = append(cfg.Proxy, pRule)
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("proxy=%q", pRule),
+			"confirm upstream address & WebSocket/SSE expectations")
+
+	case "proxy_http_version":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "zerven uses HTTP/1.1 & HTTP/2 upstream pooling automatically")
+
+	case "proxy_buffering", "proxy_request_buffering":
+		if len(st.Args) >= 2 && st.Args[1] == "off" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "zerven flushes SSE & streaming responses immediately (FlushInterval = -1)")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "", "zerven streams proxied responses unbuffered rather than buffering to temp disk files")
+		}
+
+	case "proxy_set_header":
+		if len(st.Args) >= 2 && isBuiltinProxyHeader(st.Args[1]) {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, st.Args[1],
+				fmt.Sprintf("zerven sets %s automatically (outbound Host aligns to upstream target while client Host is preserved in X-Forwarded-Host, and X-Real-IP / X-Forwarded-For are set safely)", st.Args[1]))
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+				"custom upstream header injection has no zerven.json equivalent — verify if backend requires this header")
+		}
+
+	case "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "",
+			"zerven uses 5s dial timeout & 60s sliding per-chunk write deadlines on proxied streams; verify if custom upstream read/write timeout enforcement is required")
+
+	case "add_header", "expires":
+		joined := strings.ToLower(strings.Join(st.Args[1:], " "))
+		isExpiresOneYear := name == "expires" && len(st.Args) >= 2 && (strings.EqualFold(st.Args[1], "max") || strings.EqualFold(st.Args[1], "1y") || strings.EqualFold(st.Args[1], "365d"))
+		isCacheImmutable := strings.Contains(joined, "immutable") || strings.Contains(joined, "max-age=31536000")
+		if cfg != nil && locPrefix != "/" && (isExpiresOneYear || isCacheImmutable) {
+			imm := ensureTrailingSlash(locPrefix)
+			cfg.Immutable = appendUniqueStr(cfg.Immutable, imm)
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("immutable=%q", imm), "mapped 1-year immutable asset prefix")
+			return
+		}
+		if name == "add_header" && len(st.Args) >= 2 && isBuiltinSecurityHeader(st.Args[1]) {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, st.Args[1],
+				"zerven emits baseline security headers automatically; spot-check exact header value if customized")
+			return
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"custom response header / cache expiry rule has no per-route zerven.json field — review manually")
+
+	case "access_log":
+		if cfg != nil && len(st.Args) >= 2 && st.Args[1] == "off" {
+			cfg.Quiet = true
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, "quiet=true", "disabled access logs")
+		} else {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, `log-format="json"`,
+				"zerven writes access logs to stderr instead of custom file paths")
+		}
+
+	case "error_log", "log_not_found":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "stderr", "errors and 404 status codes are recorded on stderr access logs")
+
+	case "auth_basic", "auth_basic_user_file":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "basic-auth",
+			"do NOT drop authentication: generate PBKDF2 hashes with 'zerven hash-password <user>' and add to \"basic-auth\" in zerven.json")
+
+	case "auth_request", "allow", "deny", "satisfy":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("access-control directive %q is NOT translated — enforce IP/subrequest auth at your firewall or upstream API before switching", name))
+
+	case "client_max_body_size":
+		if cfg != nil && len(st.Args) >= 2 {
+			if nBytes, ok := parseNginxByteSize(st.Args[1]); ok {
+				mergeServerMaxBodyOverride(&cfg.MaxBodyBytes, nBytes)
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("max-body-bytes=%d", nBytes),
+					"enforced request body size cap on reverse-proxied requests")
+				return
+			}
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"could not parse client_max_body_size — configure 'max-body-bytes' manually")
+
+	case "error_page":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"custom error_page template is not configurable (zerven uses '-spa' index.html fallback or standard plain-text 404/502 responses)")
+
+	case "server_tokens", "charset":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "handled automatically by zerven defaults")
+
+	default:
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("unrecognized NGINX directive %q — flagged by default so no behaviour is silently dropped", name))
+	}
+}
+
+func parseNginxByteSize(raw string) (int64, bool) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return 0, false
+	}
+	if s == "0" {
+		return 0, true
+	}
+	mult := int64(1)
+	switch s[len(s)-1] {
+	case 'k':
+		mult = 1024
+		s = s[:len(s)-1]
+	case 'm':
+		mult = 1024 * 1024
+		s = s[:len(s)-1]
+	case 'g':
+		mult = 1024 * 1024 * 1024
+		s = s[:len(s)-1]
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	if n > 0 && mult > (1<<62)/n {
+		return 0, false
+	}
+	return n * mult, true
+}
+
+func isBuiltinProxyHeader(hdr string) bool {
+	switch strings.ToLower(strings.TrimSpace(hdr)) {
+	case "host", "x-real-ip", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "upgrade", "connection":
+		return true
+	}
+	return false
+}
+
+func isBuiltinSecurityHeader(hdr string) bool {
+	switch strings.ToLower(strings.TrimSpace(hdr)) {
+	case "x-content-type-options", "x-frame-options", "referrer-policy", "permissions-policy", "strict-transport-security":
+		return true
+	}
+	return false
+}
+
+func isStrict404TryFiles(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	return args[len(args)-1] == "=404"
+}
+
+func parseLocationHeader(args []string) (prefix, modifier string) {
+	if len(args) == 1 {
+		return args[0], ""
+	}
+	if len(args) >= 2 {
+		return args[1], args[0]
+	}
+	return "", ""
+}
+
+func slicesContainsIndexFallback(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	last := args[len(args)-1]
+	return strings.HasSuffix(last, "/index.html") || last == "index.html"
+}
+
+func extractBurstArg(args []string) int {
+	for _, a := range args {
+		if strings.HasPrefix(a, "burst=") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(a, "burst=")); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func parseNginxRate(raw string) float64 {
+	if strings.HasSuffix(raw, "r/s") {
+		if v, err := strconv.ParseFloat(strings.TrimSuffix(raw, "r/s"), 64); err == nil {
+			return v
+		}
+	}
+	if strings.HasSuffix(raw, "r/m") {
+		if v, err := strconv.ParseFloat(strings.TrimSuffix(raw, "r/m"), 64); err == nil {
+			return v / 60.0
+		}
+	}
+	return 0
+}
+
+func convertNginxRewrite(args []string) (rule string, ambiguous bool) {
+	if len(args) < 2 {
+		return "", true
+	}
+	regex, replacement := args[0], args[1]
+	if strings.Contains(replacement, "$host") || strings.Contains(replacement, "$scheme") || strings.Contains(replacement, "$request_uri") {
+		return "", true
+	}
+	codeSuffix := ""
+	if len(args) >= 3 {
+		switch args[2] {
+		case "permanent":
+			codeSuffix = ":301"
+		case "redirect":
+			codeSuffix = ":302"
+		case "last", "break":
+			codeSuffix = ""
+		default:
+			return "", true
+		}
+	}
+	return regex + "=" + replacement + codeSuffix, false
+}
+
+func convertProxyPass(locPrefix, rawTarget string, upstreams map[string]parsedUpstream) (rule, failReason string) {
+	if strings.Contains(rawTarget, "$") {
+		return "", fmt.Sprintf("dynamic variable proxy_pass %q in location %q requires manual routing decision", rawTarget, locPrefix)
+	}
+	u, err := url.Parse(rawTarget)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Sprintf("invalid or unsupported proxy_pass URL %q", rawTarget)
+	}
+
+	hasReplacementURI := u.Path != "" && locPrefix != "/"
+	stripPrefix := hasReplacementURI && u.Path == "/"
+
+	var targets []string
+	if up, ok := upstreams[u.Host]; ok && len(up.servers) > 0 {
+		for _, srv := range up.servers {
+			if u.Scheme == "https" && strings.HasPrefix(srv, "http://") {
+				srv = "https://" + strings.TrimPrefix(srv, "http://")
+			}
+			if hasReplacementURI && u.Path != "/" {
+				srv = strings.TrimRight(srv, "/") + u.Path
+			}
+			targets = append(targets, srv)
+		}
+	} else {
+		base := u.Scheme + "://" + u.Host
+		if hasReplacementURI && u.Path != "/" {
+			base += strings.TrimRight(u.Path, "/")
+		}
+		targets = []string{base}
+	}
+
+	normLoc := locPrefix
+	if normLoc != "/" && !strings.HasSuffix(normLoc, "/") && strings.HasSuffix(u.Path, "/") {
+		normLoc += "/"
+	}
+
+	prefixMod := ""
+	if stripPrefix || (hasReplacementURI && u.Path != "/") {
+		prefixMod = "strip:"
+	}
+	return fmt.Sprintf("%s%s=%s", prefixMod, normLoc, strings.Join(targets, ",")), ""
+}
+
+func ensureTrailingSlash(p string) string {
+	if strings.HasSuffix(p, "/") {
+		return p
+	}
+	return p + "/"
+}
+
+func appendUniqueStr(list []string, item string) []string {
+	for _, x := range list {
+		if x == item {
+			return list
+		}
+	}
+	return append(list, item)
+}

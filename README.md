@@ -243,7 +243,7 @@ Run the reproducible benchmark protocol, race-detector suite, and native Go stdl
 ```bash
 ./benchmarks/shootout.sh
 go test -race ./...
-go test -fuzz=FuzzConvertNginxString -fuzztime=10s ./...
+go test -fuzz=FuzzConvertNginxString -fuzztime=10s .
 ```
 
 ---
