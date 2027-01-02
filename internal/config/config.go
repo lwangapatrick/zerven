@@ -27,11 +27,13 @@ type Config struct {
 	AllowDotfiles          bool
 	EnableCompression      bool
 	EnableCORS             bool
+	HeaderSpecs            []string
 	Quiet                  bool
 	LogFormat              string
 	ImmutablePrefixes      []string
 	ProxyRules             []string
 	ProxyStrip             bool
+	ProxyTimeout           time.Duration
 	LBStrategy             string
 	LBHealthPath           string
 	LBHealthInterval       time.Duration
@@ -53,6 +55,8 @@ type Config struct {
 	HTTPS                  bool              // Opt-in ephemeral in-memory ECDSA P-256 HTTPS
 	TLSCert                string            // Optional TLS certificate PEM path (hot-reloaded on mtime change)
 	TLSKey                 string            // Optional TLS private key PEM path (hot-reloaded on mtime change)
+	HTTPRedirectAddr       string            // Optional companion HTTP->HTTPS 308 redirect listener address (e.g. ":80")
+	ACMEWebroot            string            // Optional directory serving strictly /.well-known/acme-challenge/<token> on redirect listener
 	BasicAuthSpecs         []string          // Optional constant-time HTTP Basic Auth rules (`[/prefix/=]user:<hash>`)
 	Sites                  map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
 }
@@ -101,6 +105,7 @@ func AnchorConfigPaths(cfg Config, configFilePath string, cliExplicit ...map[str
 	out.RootDir = anchorOnePath(out.RootDir, pickBase("root"))
 	out.TLSCert = anchorOnePath(out.TLSCert, pickBase("tls-cert"))
 	out.TLSKey = anchorOnePath(out.TLSKey, pickBase("tls-key"))
+	out.ACMEWebroot = anchorOnePath(out.ACMEWebroot, pickBase("acme-webroot"))
 
 	if len(cfg.Sites) > 0 {
 		anchoredSites := make(map[string]Config, len(cfg.Sites))
@@ -141,6 +146,7 @@ func CollectConfigTLSAndRootPaths(cfg Config, configFilePath string) (tlsFiles, 
 	addTLS(anchored.TLSCert)
 	addTLS(anchored.TLSKey)
 	addRoot(anchored.RootDir)
+	addRoot(anchored.ACMEWebroot)
 	for _, sc := range anchored.Sites {
 		addTLS(sc.TLSCert)
 		addTLS(sc.TLSKey)

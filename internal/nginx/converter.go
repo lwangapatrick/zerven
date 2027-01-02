@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/lwangapatrick/zerven/v2/internal/httpx"
+	"github.com/lwangapatrick/zerven/v2/internal/proxy"
 )
 
 type parsedUpstream struct {
@@ -17,22 +19,26 @@ type parsedUpstream struct {
 }
 
 type exportedJSONConfig struct {
-	Root         string                        `json:"root,omitempty"`
-	SPA          bool                          `json:"spa,omitempty"`
-	List         bool                          `json:"list,omitempty"`
-	Gzip         *bool                         `json:"gzip,omitempty"`
-	Quiet        bool                          `json:"quiet,omitempty"`
-	LogFormat    string                        `json:"log-format,omitempty"`
-	Immutable    []string                      `json:"immutable,omitempty"`
-	Proxy        []string                      `json:"proxy,omitempty"`
-	LBStrategy   string                        `json:"lb-strategy,omitempty"`
-	Rewrite      []string                      `json:"rewrite,omitempty"`
-	Rate         float64                       `json:"rate,omitempty"`
-	Burst        int                           `json:"burst,omitempty"`
-	MaxBodyBytes *int64                        `json:"max-body-bytes,omitempty"`
-	TLSCert      string                        `json:"tls-cert,omitempty"`
-	TLSKey       string                        `json:"tls-key,omitempty"`
-	Sites        map[string]exportedJSONConfig `json:"sites,omitempty"`
+	Root             string                        `json:"root,omitempty"`
+	SPA              bool                          `json:"spa,omitempty"`
+	List             bool                          `json:"list,omitempty"`
+	Gzip             *bool                         `json:"gzip,omitempty"`
+	Header           []string                      `json:"header,omitempty"`
+	Quiet            bool                          `json:"quiet,omitempty"`
+	LogFormat        string                        `json:"log-format,omitempty"`
+	Immutable        []string                      `json:"immutable,omitempty"`
+	Proxy            []string                      `json:"proxy,omitempty"`
+	ProxyTimeout     string                        `json:"proxy-timeout,omitempty"`
+	LBStrategy       string                        `json:"lb-strategy,omitempty"`
+	Rewrite          []string                      `json:"rewrite,omitempty"`
+	Rate             float64                       `json:"rate,omitempty"`
+	Burst            int                           `json:"burst,omitempty"`
+	MaxBodyBytes     *int64                        `json:"max-body-bytes,omitempty"`
+	TLSCert          string                        `json:"tls-cert,omitempty"`
+	TLSKey           string                        `json:"tls-key,omitempty"`
+	HTTPRedirectAddr string                        `json:"http-redirect-addr,omitempty"`
+	ACMEWebroot      string                        `json:"acme-webroot,omitempty"`
+	Sites            map[string]exportedJSONConfig `json:"sites,omitempty"`
 }
 
 // nginxListenerIR captures a parsed `listen` directive inside an NGINX `server` block
@@ -310,11 +316,26 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 	activeListeners := make(map[string]bool)
 	anySSLListener := false
 	anyActiveTLSCertPair := false
+	sawPort80RedirectStub := false
+	capturedACMEWebroot := ""
+	capturedACMEItemIdx := -1
+	acmeWebrootConflict := false
 	var defaultServerItemIndices []int
 
 	for _, sb := range serverBlocks {
-		sv, skipAsHTTPSRedirect := auditServerBlock(res, sb, upstreams, httpDefaults)
+		sv, skipAsHTTPSRedirect, stubACME, stubACMEIdx := auditServerBlock(res, sb, upstreams, httpDefaults)
 		if skipAsHTTPSRedirect {
+			sawPort80RedirectStub = true
+			if stubACME != "" {
+				if capturedACMEWebroot == "" {
+					capturedACMEWebroot = stubACME
+					capturedACMEItemIdx = stubACMEIdx
+				} else if capturedACMEWebroot != stubACME {
+					acmeWebrootConflict = true
+					upgradeItemToManualReview(res, stubACMEIdx,
+						fmt.Sprintf("conflicting port-80 ACME webroot %q (already saw %q) — zerven supports one listener-wide 'acme-webroot'", stubACME, capturedACMEWebroot))
+				}
+			}
 			continue
 		}
 		for lKey := range sv.listenerKeys {
@@ -375,6 +396,16 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 	out.Gzip = globalGzip
 	out.Quiet = httpDefaults.Quiet
 	out.LBStrategy = globalStrategy
+	out.ProxyTimeout = httpDefaults.ProxyTimeout
+	if sawPort80RedirectStub && anyActiveTLSCertPair {
+		out.HTTPRedirectAddr = ":80"
+		if capturedACMEWebroot != "" && !acmeWebrootConflict {
+			out.ACMEWebroot = capturedACMEWebroot
+		}
+	} else if capturedACMEWebroot != "" && capturedACMEItemIdx >= 0 && !anyActiveTLSCertPair {
+		upgradeItemToManualReview(res, capturedACMEItemIdx,
+			"port-80 ACME HTTP-01 webroot requires an active HTTPS server block with ssl_certificate and ssl_certificate_key")
+	}
 
 	namedHostsCount := 0
 	for _, sv := range servers {
@@ -392,11 +423,17 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		if src.Gzip != nil {
 			dst.Gzip = src.Gzip
 		}
+		dst.Header = src.Header
 		if src.Quiet {
 			dst.Quiet = true
 		}
 		dst.Immutable = src.Immutable
 		dst.Proxy = src.Proxy
+		if src.ProxyTimeout != "" {
+			if d, err := time.ParseDuration(src.ProxyTimeout); err == nil {
+				mergeMaxDurationString(&dst.ProxyTimeout, d)
+			}
+		}
 		dst.Rewrite = src.Rewrite
 		if src.Burst > dst.Burst {
 			dst.Burst = src.Burst
@@ -579,11 +616,6 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 				continue
 			}
 			rawAddr := st.Args[1]
-			if strings.HasPrefix(rawAddr, "unix:") {
-				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-					fmt.Sprintf("Unix socket upstream %q in pool %q is not supported by zerven HTTP reverse proxy", rawAddr, poolName))
-				continue
-			}
 			isDown := false
 			hasExtraOpts := false
 			for _, opt := range st.Args[2:] {
@@ -596,6 +628,27 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 			if isDown {
 				res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
 					fmt.Sprintf("omitted server %q marked 'down' in upstream %q", rawAddr, poolName))
+				continue
+			}
+			if strings.HasPrefix(rawAddr, "unix:") {
+				parsedUnix, uErr := proxy.ParseUpstreamTarget(rawAddr, 0)
+				if uErr != nil || parsedUnix.HasQuery {
+					res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+						fmt.Sprintf("invalid Unix socket upstream %q in pool %q", rawAddr, poolName))
+					continue
+				}
+				unixSpec := "unix:" + parsedUnix.SocketPath
+				if parsedUnix.TargetURL.Path != "" {
+					unixSpec += ":" + parsedUnix.TargetURL.Path
+				}
+				up.servers = append(up.servers, unixSpec)
+				if hasExtraOpts {
+					res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, unixSpec,
+						"upstream weight/backup/max_fails parameters are not replicated; zerven uses active '-lb-health-path' probes and dial failover over Unix domain sockets")
+				} else {
+					res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, unixSpec,
+						fmt.Sprintf("added Unix domain socket backend to upstream pool %q", poolName))
+				}
 				continue
 			}
 			addr := rawAddr
@@ -618,20 +671,30 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 	return up
 }
 
-func auditPort80RedirectStubTree(res *NginxImportResult, sb nginxStmt) {
-	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConvertedWithDiff, "port-80->https",
-		"omitted port-80 HTTP->HTTPS redirect block (a single zerven process binds one port; enforce HTTP->HTTPS at your edge/firewall or a separate port-80 redirect unit)")
-	for _, st := range sb.Block {
-		if len(st.Args) == 0 {
-			continue
-		}
-		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "port-80->https",
-			"part of omitted port-80 HTTP->HTTPS redirect stub")
-		for _, inner := range st.Block {
-			if len(inner.Args) == 0 {
+func auditPort80RedirectStubTree(res *NginxImportResult, sb nginxStmt) (acmeWebroot string, acmeItemIdx int) {
+	acmeItemIdx = -1
+	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConvertedWithDiff, `http-redirect-addr=":80"`,
+		"translated port-80 HTTP->HTTPS redirect block into companion '-http-redirect-addr :80' 308 listener when paired with active HTTPS server(s)")
+	var visit func(stmts []nginxStmt)
+	visit = func(stmts []nginxStmt) {
+		for _, st := range stmts {
+			if len(st.Args) == 0 {
 				continue
 			}
-			auditNotApplicableSubtree(res, inner, "part of omitted port-80 HTTP->HTTPS redirect stub")
+			if st.Block == nil && st.Args[0] == "root" && len(st.Args) == 2 {
+				acmeWebroot = st.Args[1]
+				acmeItemIdx = len(res.Items)
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("acme-webroot=%q", acmeWebroot),
+					"mapped /.well-known/acme-challenge/ root to *os.Root-confined 'acme-webroot'")
+				continue
+			}
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "port-80->https",
+				"handled by companion '-http-redirect-addr :80' 308 redirect & RFC 8555 ACME HTTP-01 listener")
+			if len(st.Block) > 0 {
+				visit(st.Block)
+			}
 		}
 	}
+	visit(sb.Block)
+	return acmeWebroot, acmeItemIdx
 }

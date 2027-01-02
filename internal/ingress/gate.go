@@ -16,18 +16,28 @@ type IngressRequest struct {
 	Raw               *http.Request
 	InitialPath       CanonicalPath
 	Path              CanonicalPath
+	FoldedPath        string
 	Client            ClientIdentity
 	ConsumedBasicAuth bool
 }
 
 // IngressGate enforces zerven's single front-door admission pipeline.
 type IngressGate struct {
-	EnableCORS  bool
-	TrustProxy  bool
-	TrustedNets []*net.IPNet
-	Limiter     *RateLimiter
-	AuthGuard   *BasicAuthGuard
-	Rewrites    []RewriteRule
+	EnableCORS    bool
+	HeaderPolicy  *httpx.HeaderPolicy
+	ProxyPrefixes []RoutePrefix
+	TrustProxy    bool
+	TrustedNets   []*net.IPNet
+	Limiter       *RateLimiter
+	AuthGuard     *BasicAuthGuard
+	Rewrites      []RewriteRule
+}
+
+func (g *IngressGate) policy() *httpx.HeaderPolicy {
+	if g.HeaderPolicy != nil {
+		return g.HeaderPolicy
+	}
+	return &httpx.HeaderPolicy{EnableCORS: g.EnableCORS}
 }
 
 func isSafeRedirectTarget(target string, ruleTarget string) bool {
@@ -55,9 +65,11 @@ func splitInternalRewriteTarget(target string) (pathPart, queryPart string, hasQ
 // Admit runs the full front-door security pipeline on (w, r). When handled == true,
 // IngressGate has already written the final HTTP response.
 func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *IngressRequest, handled bool) {
+	pol := g.policy()
+
 	cp, err := ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
 	if err != nil {
-		httpx.SetSecurityHeaders(w.Header(), r, g.EnableCORS)
+		pol.Apply(w.Header(), r, "/", false)
 		w.Header().Set("Cache-Control", "no-store")
 		httpx.SetNote(w, "400-bad-path")
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -65,10 +77,11 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 	}
 
 	if cp.Clean() == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		httpx.WriteHealthzOK(w, r, g.EnableCORS)
+		httpx.WriteHealthzOKWithPolicy(w, r, pol)
 		return nil, true
 	}
 
+	foldedCP := FoldPathForScopeMatch(cp.Clean())
 	clientID := ResolveClientIdentity(r, g.TrustProxy, g.TrustedNets)
 	httpx.SetAccessIdentity(w, clientID.ClientIP, clientID.ForwardedHost, "")
 
@@ -76,11 +89,33 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 		allowed, remaining, retryAfter := g.Limiter.AllowIP(clientID.ClientIP)
 		g.Limiter.WriteRateHeaders(w.Header(), remaining)
 		if !allowed {
-			httpx.SetSecurityHeaders(w.Header(), r, g.EnableCORS)
+			pol.Apply(w.Header(), r, foldedCP, false)
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			w.Header().Set("Cache-Control", "no-store")
 			httpx.SetNote(w, "429-ratelimit")
 			http.Error(w, "429 too many requests", http.StatusTooManyRequests)
+			return nil, true
+		}
+	}
+
+	// Browser CORS preflight OPTIONS requests omit credentials by W3C Fetch spec.
+	// Handle active CORS preflights directly at the edge with 204 No Content (zero body,
+	// no upstream mutation, rate-limited above) before Basic Auth credential challenges.
+	if r.Method == http.MethodOptions {
+		preflightCP := cp
+		preflightFolded := foldedCP
+		if len(g.Rewrites) > 0 {
+			if target, code, _, matched := EvaluateRewritesWithRule(cp.WirePath(), g.Rewrites); matched && code == 0 {
+				rewrittenPath, _, _ := splitInternalRewriteTarget(target)
+				if nextCP, pErr := ParseCanonicalPath(rewrittenPath, ""); pErr == nil {
+					preflightCP = nextCP
+					preflightFolded = FoldPathForScopeMatch(nextCP.Clean())
+				}
+			}
+		}
+		if pol.IsCORSPreflight(r, preflightFolded) {
+			isProxied := MatchesAnyRoutePrefix(preflightCP, g.ProxyPrefixes)
+			pol.WriteCORSPreflight(w, r, preflightFolded, isProxied)
 			return nil, true
 		}
 	}
@@ -90,9 +125,9 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 		dec := g.AuthGuard.AuthorizeIngress(r, cp, clientID.ClientIP)
 		if !dec.Authorized {
 			if dec.TooManyRequests {
-				writeBasicAuthRateLimited(w, r, g.EnableCORS, dec.RetryAfterSecs)
+				writeBasicAuthRateLimitedWithPolicy(w, r, pol, foldedCP, dec.RetryAfterSecs)
 			} else {
-				writeBasicAuthChallenge(w, r, g.EnableCORS)
+				writeBasicAuthChallengeWithPolicy(w, r, pol, foldedCP)
 			}
 			return nil, true
 		}
@@ -109,7 +144,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 			if code != 0 {
 				pathOnlyForLog, _, _ := splitInternalRewriteTarget(target)
 				if !isSafeRedirectTarget(target, ruleTarget) {
-					httpx.SetSecurityHeaders(w.Header(), r, g.EnableCORS)
+					pol.Apply(w.Header(), r, foldedCP, false)
 					w.Header().Set("Cache-Control", "no-store")
 					httpx.SetNote(w, "400-unsafe-redirect")
 					http.Error(w, "bad request", http.StatusBadRequest)
@@ -120,7 +155,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 				if r.URL.RawQuery != "" && !strings.Contains(finalTarget, "?") {
 					finalTarget += "?" + r.URL.RawQuery
 				}
-				httpx.SetSecurityHeaders(w.Header(), r, g.EnableCORS)
+				pol.Apply(w.Header(), r, foldedCP, true)
 				http.Redirect(w, r, finalTarget, code)
 				return nil, true
 			}
@@ -128,12 +163,13 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 			rewrittenPath, rewrittenQuery, hasRewrittenQuery := splitInternalRewriteTarget(target)
 			nextCP, pErr := ParseCanonicalPath(rewrittenPath, "")
 			if pErr != nil {
-				httpx.SetSecurityHeaders(w.Header(), r, g.EnableCORS)
+				pol.Apply(w.Header(), r, foldedCP, false)
 				w.Header().Set("Cache-Control", "no-store")
 				httpx.SetNote(w, "400-bad-rewrite")
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return nil, true
 			}
+			nextFolded := FoldPathForScopeMatch(nextCP.Clean())
 			httpx.SetNote(w, "rewrite:"+nextCP.WirePath())
 			if hasRewrittenQuery {
 				if r.URL.RawQuery != "" {
@@ -147,9 +183,9 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 				dec := g.AuthGuard.AuthorizeIngress(r, nextCP, clientID.ClientIP)
 				if !dec.Authorized {
 					if dec.TooManyRequests {
-						writeBasicAuthRateLimited(w, r, g.EnableCORS, dec.RetryAfterSecs)
+						writeBasicAuthRateLimitedWithPolicy(w, r, pol, nextFolded, dec.RetryAfterSecs)
 					} else {
-						writeBasicAuthChallenge(w, r, g.EnableCORS)
+						writeBasicAuthChallengeWithPolicy(w, r, pol, nextFolded)
 					}
 					return nil, true
 				}
@@ -161,6 +197,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 				}
 			}
 			cp = nextCP
+			foldedCP = nextFolded
 		}
 	}
 
@@ -171,6 +208,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 		Raw:               r,
 		InitialPath:       initialCP,
 		Path:              cp,
+		FoldedPath:        foldedCP,
 		Client:            clientID,
 		ConsumedBasicAuth: consumedAuth,
 	}, false

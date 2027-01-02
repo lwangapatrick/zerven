@@ -92,6 +92,7 @@ func FuzzConvertNginxString(f *testing.F) {
 		`server { if ($host = "x") { return 301 https://y; } auth_basic "Restricted"; proxy_cache my_cache; }`,
 		`unclosed { "string`,
 		`server { rewrite ^/old/(.*)$ /new/$1 permanent; add_header X-Custom "1"; }`,
+		`http { upstream app { server unix:/run/app.sock; } server { listen 80; location /.well-known/acme-challenge/ { root /var/www/certbot; } return 301 https://$host$request_uri; } server { listen 443 ssl; ssl_certificate /etc/ssl/c.pem; ssl_certificate_key /etc/ssl/k.pem; location /api/ { proxy_pass http://app/; proxy_read_timeout 180s; } } }`,
 	} {
 		f.Add(seed)
 	}

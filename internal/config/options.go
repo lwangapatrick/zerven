@@ -35,6 +35,7 @@ type BoundServerFlags struct {
 	ProxyFlags   MultiFlag
 	RewriteFlags MultiFlag
 	BasicAuth    MultiFlag
+	HeaderFlags  MultiFlag
 	TrustedProxy MultiFlag
 }
 
@@ -154,6 +155,27 @@ var ServerOptions = []OptionSpec{
 		Inherit: func(parent Config, site *Config) { site.EnableCORS = parent.EnableCORS },
 	},
 	{
+		Key:           "header",
+		Usage:         "Custom response header override/suppression (repeatable): '[/prefix/=]Header-Name: [value]'",
+		InheritToSite: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.Var(&b.HeaderFlags, "header", "Custom response header override/suppression (repeatable): '[/prefix/=]Header-Name: [value]'")
+		},
+		ApplyFlag: func(b *BoundServerFlags, dst *Config, _ map[string]bool) {
+			dst.HeaderSpecs = b.HeaderFlags
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v []string) {
+				if !explicit {
+					dst.HeaderSpecs = v
+				}
+			})
+		},
+		Inherit: func(parent Config, site *Config) {
+			site.HeaderSpecs = append([]string(nil), parent.HeaderSpecs...)
+		},
+	},
+	{
 		Key:           "quiet",
 		Usage:         "Disable per-request access logs (recommended for benchmarks)",
 		IsBool:        true,
@@ -246,6 +268,32 @@ var ServerOptions = []OptionSpec{
 			})
 		},
 		Inherit: func(parent Config, site *Config) { site.ProxyStrip = parent.ProxyStrip },
+	},
+	{
+		Key:           "proxy-timeout",
+		Usage:         "Maximum wait for an upstream backend's first response header (default 60s)",
+		InheritToSite: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.DurationVar(&b.Cfg.ProxyTimeout, "proxy-timeout", 60*time.Second, "Maximum wait for an upstream backend's first response header (default 60s)")
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			var durStr *string
+			if err := json.Unmarshal(raw, &durStr); err != nil {
+				return err
+			}
+			if durStr == nil {
+				return nil
+			}
+			d, err := time.ParseDuration(*durStr)
+			if err != nil {
+				return fmt.Errorf("proxy-timeout: %w", err)
+			}
+			if !explicit {
+				dst.ProxyTimeout = d
+			}
+			return nil
+		},
+		Inherit: func(parent Config, site *Config) { site.ProxyTimeout = parent.ProxyTimeout },
 	},
 	{
 		Key:           "lb-strategy",
@@ -541,6 +589,36 @@ var ServerOptions = []OptionSpec{
 			return decodeNonNull(raw, func(v string) {
 				if !explicit {
 					dst.TLSKey = v
+				}
+			})
+		},
+	},
+	{
+		Key:          "http-redirect-addr",
+		Usage:        "Companion plain-HTTP listener address that 308-redirects to HTTPS (e.g. :80)",
+		ListenerOnly: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.StringVar(&b.Cfg.HTTPRedirectAddr, "http-redirect-addr", "", "Companion plain-HTTP listener address that 308-redirects to HTTPS (e.g. :80)")
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v string) {
+				if !explicit {
+					dst.HTTPRedirectAddr = v
+				}
+			})
+		},
+	},
+	{
+		Key:          "acme-webroot",
+		Usage:        "Webroot directory for serving RFC 8555 /.well-known/acme-challenge/<token> on -http-redirect-addr",
+		ListenerOnly: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.StringVar(&b.Cfg.ACMEWebroot, "acme-webroot", "", "Webroot directory for serving RFC 8555 /.well-known/acme-challenge/<token> on -http-redirect-addr")
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v string) {
+				if !explicit {
+					dst.ACMEWebroot = v
 				}
 			})
 		},

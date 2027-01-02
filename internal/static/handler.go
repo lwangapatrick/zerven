@@ -25,9 +25,40 @@ const (
 // ServeOptions configures static file serving behavior.
 type ServeOptions struct {
 	EnableCORS             bool
+	HeaderPolicy           *httpx.HeaderPolicy
+	FoldedPath             string
+	ClientIP               string
+	SiteNotFound           func(w http.ResponseWriter, r *http.Request, foldedPath, clientIP string)
+	NotFoundHandler        func(http.ResponseWriter, *http.Request)
 	EnableCompression      bool
 	AllowDotfiles          bool
 	StreamWriteIdleTimeout time.Duration
+}
+
+func (o ServeOptions) policy() *httpx.HeaderPolicy {
+	if o.HeaderPolicy != nil {
+		return o.HeaderPolicy
+	}
+	return &httpx.HeaderPolicy{EnableCORS: o.EnableCORS}
+}
+
+func (o ServeOptions) foldedPath() string {
+	if o.FoldedPath != "" {
+		return o.FoldedPath
+	}
+	return "/"
+}
+
+func (o ServeOptions) writeNotFound(w http.ResponseWriter, r *http.Request) {
+	if o.SiteNotFound != nil {
+		o.SiteNotFound(w, r, o.foldedPath(), o.ClientIP)
+		return
+	}
+	if o.NotFoundHandler != nil {
+		o.NotFoundHandler(w, r)
+		return
+	}
+	httpx.WriteNotFoundWithPolicy(w, r, o.policy(), o.foldedPath())
 }
 
 // IsNonHTMLStaticAssetPath reports whether cp ends in a known non-HTML static asset extension.
@@ -176,12 +207,17 @@ func OpenRegularFileWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.C
 	return f, rel, fi, true
 }
 
-// RenderDirectoryListing renders an HTML directory listing directly from the already-open dirFile.
-func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.File, cp ingress.CanonicalPath, enableCORS, allowDotfiles bool) {
+// RenderDirectoryListingWithPolicy renders an HTML directory listing directly from the already-open dirFile.
+func RenderDirectoryListingWithPolicy(w http.ResponseWriter, r *http.Request, dirFile *os.File, cp ingress.CanonicalPath, policy *httpx.HeaderPolicy, allowDotfiles bool, notFound func(http.ResponseWriter, *http.Request)) {
 	cleanPath := cp.Clean()
+	folded := ingress.FoldPathForScopeMatch(cleanPath)
 	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
-		httpx.WriteNotFound(w, r, enableCORS)
+		if notFound != nil {
+			notFound(w, r)
+		} else {
+			httpx.WriteNotFoundWithPolicy(w, r, policy, folded)
+		}
 		return
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -191,8 +227,8 @@ func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.
 		return entries[i].Name() < entries[j].Name()
 	})
 
-	httpx.SetSecurityHeaders(w.Header(), r, enableCORS)
 	w.Header().Set("Cache-Control", "no-cache")
+	policy.Effective().Apply(w.Header(), r, folded, true)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	httpx.SetNote(w, "dir-list")
@@ -236,28 +272,78 @@ func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.
 	_, _ = io.WriteString(w, "</ul></body></html>\n")
 }
 
-// ServeStaticFile serves relPath within staticRoot with ETag, precompressed sidecar negotiation,
-// pooled live gzip fallback, multi-Range DoS cap, and sliding per-write deadlines.
-// If rawFile is nil, it is lazily opened via OpenSameInodeInRoot only when neither 304 Not Modified
-// nor a precompressed sidecar (.br/.zst/.gz) satisfies the request.
+// RenderDirectoryListing renders an HTML directory listing directly from the already-open dirFile.
+func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.File, cp ingress.CanonicalPath, enableCORS, allowDotfiles bool) {
+	RenderDirectoryListingWithPolicy(w, r, dirFile, cp, &httpx.HeaderPolicy{EnableCORS: enableCORS}, allowDotfiles, nil)
+}
+
+// negotiateRepresentation selects the winning encoding representation (`sidecar`, `live-gzip`, or `identity`)
+// before conditional headers are evaluated so every distinct byte representation emits its own RFC 9110 validator.
+func negotiateRepresentation(r *http.Request, staticRoot *os.Root, relPath string, fi fs.FileInfo, compressible bool) (
+	hasSidecar bool,
+	scCand httpx.EncodingSpec,
+	scRel string,
+	scInfo fs.FileInfo,
+	useLiveGzip bool,
+	etag string,
+) {
+	if compressible {
+		neg := httpx.NegotiateEncodings(r)
+		var gzipAccepted bool
+		for i := 0; i < neg.Len; i++ {
+			cand := neg.Items[i]
+			if cand.Name == "gzip" {
+				gzipAccepted = true
+			}
+			if !hasSidecar && staticRoot != nil {
+				candRel := relPath + cand.Ext
+				if lfi, err := staticRoot.Lstat(candRel); err == nil && lfi.Mode().IsRegular() {
+					hasSidecar = true
+					scCand = cand
+					scRel = candRel
+					scInfo = lfi
+				}
+			}
+		}
+		if hasSidecar {
+			etag = httpx.FormatStrongETag(scInfo.ModTime().UnixNano(), scInfo.Size(), scCand.Name)
+			return
+		}
+		if gzipAccepted && fi.Size() >= MinGzipBytes {
+			useLiveGzip = true
+			etag = httpx.FormatWeakETag(fi.ModTime().UnixNano(), fi.Size(), "gzip")
+			return
+		}
+	}
+	etag = httpx.FormatStrongETag(fi.ModTime().UnixNano(), fi.Size(), "")
+	return
+}
+
+// ServeStaticFile serves relPath within staticRoot with representation-specific RFC 9110
+// strong/weak ETags, unified If-Match / If-Unmodified-Since / If-None-Match / If-Modified-Since
+// precondition evaluation (without opening file descriptors on 304/412), If-Range 206 resume,
+// precompressed sidecar negotiation, pooled live gzip fallback, and zero-copy sendfile(2).
 func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root, rawFile *os.File, relPath string, fi fs.FileInfo, cacheControl string, opts ServeOptions) {
 	h := w.Header()
-	httpx.SetSecurityHeaders(h, r, opts.EnableCORS)
-	h.Set("Content-Type", httpx.MIMEForPath(relPath))
+	pol := opts.policy()
+	folded := opts.foldedPath()
+
 	if cacheControl != "" {
 		h.Set("Cache-Control", cacheControl)
 	}
+	pol.Apply(h, r, folded, cacheControl != "no-store")
+	if cacheControl == "no-store" {
+		h.Set("Cache-Control", "no-store")
+	}
+	h.Set("Content-Type", httpx.MIMEForPath(relPath))
 
 	compressible := opts.EnableCompression && httpx.IsCompressibleExt(relPath)
 	if compressible {
-		h.Add("Vary", "Accept-Encoding")
+		httpx.AddVaryToken(h, "Accept-Encoding")
 	}
 
-	etag := fmt.Sprintf(`W/"%x-%x"`, fi.ModTime().UnixNano(), fi.Size())
-	h.Set("ETag", etag)
-	if httpx.ETagMatches(r.Header.Get("If-None-Match"), etag) {
-		httpx.SetNote(w, "304-etag")
-		w.WriteHeader(http.StatusNotModified)
+	hasSidecar, scCand, scRel, scLfi, useLiveGzip, etag := negotiateRepresentation(r, staticRoot, relPath, fi, compressible)
+	if httpx.EvaluatePreconditions(w, r, etag, fi.ModTime(), "304-") {
 		return
 	}
 
@@ -267,33 +353,23 @@ func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root
 	}
 	outW := httpx.NewSlidingWriteDeadlineWriter(w, writeIdle)
 
-	var gzipAccepted bool
-	if compressible {
-		candidates := AcceptedEncodings(r)
-		for _, cand := range candidates {
-			if cand.Name == "gzip" {
-				gzipAccepted = true
+	if hasSidecar {
+		if scFile, scOpenedInfo, ok := OpenSameInodeInRoot(staticRoot, scRel, scLfi); ok && scOpenedInfo.Mode().IsRegular() {
+			h.Set("ETag", httpx.FormatStrongETag(scOpenedInfo.ModTime().UnixNano(), scOpenedInfo.Size(), scCand.Name))
+			h.Set("Content-Encoding", scCand.Name)
+			h.Set("Content-Length", strconv.FormatInt(scOpenedInfo.Size(), 10))
+			httpx.SetNote(w, scCand.Name+"-sidecar")
+			outW.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.CopyN(outW, scFile, scOpenedInfo.Size())
 			}
-			if staticRoot != nil {
-				scRel := relPath + cand.Ext
-				if lfi, err := staticRoot.Lstat(scRel); err == nil && lfi.Mode().IsRegular() {
-					if scFile, scInfo, ok := OpenSameInodeInRoot(staticRoot, scRel, lfi); ok && scInfo.Mode().IsRegular() {
-						h.Set("Content-Encoding", cand.Name)
-						h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
-						h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
-						httpx.SetNote(w, cand.Name+"-sidecar")
-						outW.WriteHeader(http.StatusOK)
-						if r.Method != http.MethodHead {
-							_, _ = io.CopyN(outW, scFile, scInfo.Size())
-						}
-						_ = scFile.Close()
-						return
-					} else if ok {
-						_ = scFile.Close()
-					}
-				}
-			}
+			_ = scFile.Close()
+			return
+		} else if ok {
+			_ = scFile.Close()
 		}
+		// Sidecar changed/disappeared concurrently: recompute fallback representation validator.
+		useLiveGzip = compressible && fi.Size() >= MinGzipBytes && httpx.AcceptsGzip(r)
 	}
 
 	if rng := r.Header.Get("Range"); rng != "" {
@@ -312,28 +388,29 @@ func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root
 				_ = opened.Close()
 			}
 			h.Del("ETag")
+			h.Del("Last-Modified")
 			h.Del("Vary")
-			httpx.WriteNotFound(w, r, opts.EnableCORS)
+			opts.writeNotFound(w, r)
 			return
 		}
 		defer func() { _ = opened.Close() }()
 		rawFile = opened
 		fi = openedInfo
-		h.Set("ETag", fmt.Sprintf(`W/"%x-%x"`, fi.ModTime().UnixNano(), fi.Size()))
 	}
 
-	if compressible && gzipAccepted && fi.Size() >= MinGzipBytes {
+	if useLiveGzip && fi.Size() >= MinGzipBytes {
+		h.Set("ETag", httpx.FormatWeakETag(fi.ModTime().UnixNano(), fi.Size(), "gzip"))
 		h.Set("Content-Encoding", "gzip")
 		h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
 		httpx.SetNote(w, "gzip-live")
 		outW.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodHead {
-			return
+		if r.Method != http.MethodHead {
+			_ = StreamLiveGzip(outW, rawFile)
 		}
-		_ = StreamLiveGzip(outW, rawFile)
 		return
 	}
 
+	h.Set("ETag", httpx.FormatStrongETag(fi.ModTime().UnixNano(), fi.Size(), ""))
 	if r.Header.Get("Range") != "" {
 		httpx.SetNote(w, "range")
 	} else {
@@ -341,4 +418,117 @@ func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root
 	}
 
 	http.ServeContent(outW, r, fi.Name(), fi.ModTime(), rawFile)
+}
+
+// ServeStaticErrorDocument serves a custom static error document (such as `/404.html` in non-SPA mode)
+// confined inside staticRoot (*os.Root) with the exact HTTP error status code (never 304 or 206),
+// supporting precompressed `.br`/`.zst`/`.gz` sidecars, pooled live-gzip, zero-copy sendfile(2), and HEAD.
+func ServeStaticErrorDocument(w http.ResponseWriter, r *http.Request, staticRoot *os.Root, relPath string, fi fs.FileInfo, statusCode int, note string, opts ServeOptions) bool {
+	if staticRoot == nil || fi == nil {
+		return false
+	}
+	h := w.Header()
+	pol := opts.policy()
+	folded := opts.foldedPath()
+
+	writeIdle := opts.StreamWriteIdleTimeout
+	if writeIdle <= 0 {
+		writeIdle = httpx.DefaultWriteIdleTimeout
+	}
+	outW := httpx.NewSlidingWriteDeadlineWriter(w, writeIdle)
+	compressible := opts.EnableCompression && httpx.IsCompressibleExt(relPath)
+
+	// Do not negotiate Range on error documents; inspect Accept-Encoding directly.
+	if compressible {
+		rNoRange := r
+		if r.Header.Get("Range") != "" {
+			rClone := r.Clone(r.Context())
+			rClone.Header = r.Header.Clone()
+			rClone.Header.Del("Range")
+			rNoRange = rClone
+		}
+		neg := httpx.NegotiateEncodings(rNoRange)
+		var gzipAccepted bool
+		for i := 0; i < neg.Len; i++ {
+			cand := neg.Items[i]
+			if cand.Name == "gzip" {
+				gzipAccepted = true
+			}
+			scRel := relPath + cand.Ext
+			if scLfi, err := staticRoot.Lstat(scRel); err == nil && scLfi.Mode().IsRegular() {
+				if scFile, scInfo, ok := OpenSameInodeInRoot(staticRoot, scRel, scLfi); ok && scInfo.Mode().IsRegular() {
+					pol.Apply(h, r, folded, false)
+					h.Set("Cache-Control", "no-cache")
+					h.Set("Content-Type", httpx.MIMEForPath(relPath))
+					httpx.AddVaryToken(h, "Accept-Encoding")
+					h.Set("Content-Encoding", cand.Name)
+					h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
+					if note != "" {
+						httpx.SetNote(w, note)
+					}
+					outW.WriteHeader(statusCode)
+					if r.Method != http.MethodHead {
+						_, _ = io.CopyN(outW, scFile, scInfo.Size())
+					}
+					_ = scFile.Close()
+					return true
+				} else if ok {
+					_ = scFile.Close()
+				}
+			}
+		}
+
+		rawFile, openedInfo, ok := OpenSameInodeInRoot(staticRoot, relPath, fi)
+		if !ok || !openedInfo.Mode().IsRegular() {
+			if ok {
+				_ = rawFile.Close()
+			}
+			return false
+		}
+		defer func() { _ = rawFile.Close() }()
+
+		pol.Apply(h, r, folded, false)
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Content-Type", httpx.MIMEForPath(relPath))
+		httpx.AddVaryToken(h, "Accept-Encoding")
+		if note != "" {
+			httpx.SetNote(w, note)
+		}
+		if gzipAccepted && openedInfo.Size() >= MinGzipBytes {
+			h.Set("Content-Encoding", "gzip")
+			outW.WriteHeader(statusCode)
+			if r.Method != http.MethodHead {
+				_ = StreamLiveGzip(outW, rawFile)
+			}
+			return true
+		}
+		h.Set("Content-Length", strconv.FormatInt(openedInfo.Size(), 10))
+		outW.WriteHeader(statusCode)
+		if r.Method != http.MethodHead {
+			_, _ = io.CopyN(outW, rawFile, openedInfo.Size())
+		}
+		return true
+	}
+
+	rawFile, openedInfo, ok := OpenSameInodeInRoot(staticRoot, relPath, fi)
+	if !ok || !openedInfo.Mode().IsRegular() {
+		if ok {
+			_ = rawFile.Close()
+		}
+		return false
+	}
+	defer func() { _ = rawFile.Close() }()
+
+	pol.Apply(h, r, folded, false)
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Content-Type", httpx.MIMEForPath(relPath))
+	h.Set("Content-Length", strconv.FormatInt(openedInfo.Size(), 10))
+	if note != "" {
+		httpx.SetNote(w, note)
+	}
+	outW.WriteHeader(statusCode)
+	if r.Method != http.MethodHead {
+		_, _ = io.CopyN(outW, rawFile, openedInfo.Size())
+	}
+	return true
 }

@@ -144,17 +144,17 @@ resolve relative to the directory containing `zerven.json`, while explicit CLI f
 use the current working directory. An explicit flag wins regardless of argument order. Passing
 `-rewrite` or `-proxy` replaces that entire list with the rules from the command line.
 
-Use the flag names without the dash: `root`, `spa`, `list`, `dotfiles`, `gzip`, `cors`, `quiet`,
-`log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
+Use the flag names without the dash: `root`, `spa`, `list`, `dotfiles`, `gzip`, `cors`, `header`, `quiet`,
+`log-format`, `immutable`, `proxy`, `proxy-strip`, `proxy-timeout`, `lb-strategy`, `lb-health-path`,
 `lb-health-interval`, `rewrite`, `basic-auth`, `rate`, `burst`, `trust-proxy`,
 `trusted-proxies`, `max-body-bytes`, `env-prefix`, `env-global`, `debug-headers`,
-`watch`, `https`, `tls-cert`, `tls-key`, and `sites`.
-Use string arrays for `immutable`, `proxy`, `rewrite`, `basic-auth`, and `trusted-proxies`, a duration string for
-`lb-health-interval`, and an optional `"sites": { "app.example.com": { ... }, "*.example.com": { ... } }`
+`watch`, `https`, `tls-cert`, `tls-key`, `http-redirect-addr`, `acme-webroot`, and `sites`.
+Use string arrays for `immutable`, `proxy`, `rewrite`, `basic-auth`, `header`, and `trusted-proxies`, duration strings for
+`lb-health-interval` and `proxy-timeout` (default `60s` upstream response-header deadline), listener-level `http-redirect-addr` (e.g. `":80"`) + optional `*os.Root`-confined `acme-webroot` (e.g. `"/var/www/certbot"`, serving strictly `/.well-known/acme-challenge/<base64url-token>` and returning `308 Permanent Redirect` to HTTPS for configured hosts or `421 Misdirected Request` for unknown `Host` headers), and an optional `"sites": { "app.example.com": { ... }, "*.example.com": { ... } }`
 map for multi-domain virtual hosting (with deterministic SNI & PEM renewal reloading).
-In `-spa` mode, unproxied `/api` and `/api/*` requests return `404` rather than `index.html` so misconfigured API routes fail visibly (plain static mode without `-spa` serves a static `/api/` directory normally).
-Send `SIGHUP` (`systemctl reload zerven`) to swap `zerven.json` atomically while draining in-flight requests on the previous runtime, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
-to pre-validate edits. Listener bind address/port (`-port`, `-addr`) and one-shot commands
+In `-spa` mode, unproxied `/api` and `/api/*` requests return `404` rather than `index.html` so misconfigured API routes fail visibly, while pre-rendered static-export subpages (`/pricing` → `pricing.html`, `/blog` → `blog.html` alongside `blog/*.html`) resolve directly before SPA fallback and receive RAM-cached `-env-prefix` `window.__ENV__` injection across every HTML page; in non-SPA static mode, `zerven` serves a static `/api/` directory normally, resolves extensionless clean `.html` URLs, and automatically serves `/404.html` (with HTTP status `404`, confined inside `*os.Root`) when present. Pass repeatable `-header '[/prefix/=]Header-Name: [value]'` rules (or `"header"` in `zerven.json`) to add or override response headers such as `Content-Security-Policy`, `Permissions-Policy`, or WASM `Cross-Origin-Opener-Policy`/`Cross-Origin-Embedder-Policy` (an empty value like `-header '/embed/=X-Frame-Options:'` suppresses a built-in default header).
+Send `SIGHUP` (`systemctl reload zerven`) to swap `zerven.json` atomically while draining in-flight requests on the previous runtime, run `zerven service -socket` for zero-capability (`CapabilityBoundingSet=`) `systemd` `LISTEN_FDS` socket activation across `:443` and `:80`, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
+to pre-validate edits. Primary listener bind address/port (`-port`, `-addr`) and one-shot commands
 (`init`, `trust`, `untrust`, `validate`, `service`, `from-nginx`, `hash-password`,
 `-precompress`, `-probe`) remain command-line flags. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)** for full VM recipes.
 
@@ -173,18 +173,19 @@ Startup messages keep their usual text format.
 
 ### Reverse proxy, WebSockets & SSE streaming
 
-`-proxy /prefix/=http://host1:port[,http://host2:port]` turns `zerven` into a single-binary static frontend + backend API gateway with zero external config files:
+`-proxy /prefix/=http://host1:port[,unix:/run/app.sock]` turns `zerven` into a single-binary static frontend + backend API gateway with zero external config files:
 
-- **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
-- **Zero-Buffering SSE & Streaming APIs:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) with a `60s` sliding per-chunk write deadline so idle SSE streams stay open indefinitely while stalled zero-window sockets fail cleanly.
-- **Canonical Front-Door Security & Trusted-Proxy-Gated Headers:** Canonicalizes every request path once at ingress (rejecting `%2F`, `\`, NUL, control bytes, and single/multi-encoded `..` with `400`, and collapsing `//` and `/./` before Basic Auth, rate limiting, rewrites, or proxying), enforces segment-boundary prefix matching across `-basic-auth`, `-proxy`, and `-immutable`, strips Basic Auth `Authorization` headers consumed at the `zerven` edge before forwarding upstream, aligns the outbound `Host` header with the upstream target while preserving the client host in `X-Forwarded-Host`, strips URL-override headers (`X-Original-URL`, `X-Rewrite-URL`, `Forwarded`, `CF-Connecting-IP`) unconditionally, and enforces a **10 MiB default request-body limit** on proxied requests (pass `-max-body-bytes 0` for unlimited streaming, and `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` to trust forwarding headers only from explicit L7 CIDRs).
+- **TCP (`http://` / `https://`) & Unix Domain Socket (`unix:/abs/path.sock[:/base]`) Upstreams:** Pool across local or remote TCP backends and local Gunicorn / Uvicorn / Puma / PHP-FPM-HTTP / Node Unix sockets with zero loopback TCP port exposure, configurable `-proxy-timeout` response-header wait windows (default `60s`, e.g. `-proxy-timeout 3m` for long exports/LLM streams), and automatic outbound `Host` + symmetric `Location` redirect rewriting.
+- **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`, including over Unix domain sockets) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
+- **Zero-Buffering SSE, Streaming APIs & Automatic JSON Gzip:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) with a `60s` sliding per-chunk write deadline so idle SSE streams stay open indefinitely while stalled zero-window sockets fail cleanly, and transparently `gzip`-compresses eligible `>= 1 KiB` upstream JSON/text responses when `-gzip` is enabled (excluding SSE, WebSockets, pre-encoded payloads, and `Cache-Control: no-transform`).
+- **Canonical Front-Door Security & Trusted-Proxy-Gated Headers:** Canonicalizes every request path once at ingress (rejecting `%2F`, `\`, NUL, control bytes, and single/multi-encoded `..` with `400`, and collapsing `//` and `/./` before Basic Auth, rate limiting, rewrites, or proxying), enforces segment-boundary prefix matching across `-basic-auth`, `-proxy`, `-header`, and `-immutable`, strips Basic Auth `Authorization` headers consumed at the `zerven` edge before forwarding upstream, aligns the outbound `Host` header with the upstream target while preserving the client host in `X-Forwarded-Host` and symmetrically rewriting upstream `Location` redirect headers back to the client-facing origin/prefix (`proxy_redirect default`), strips URL-override headers (`X-Original-URL`, `X-Rewrite-URL`, `Forwarded`, `CF-Connecting-IP`) unconditionally, and enforces a **10 MiB default request-body limit** on proxied requests (pass `-max-body-bytes 0` for unlimited streaming, and `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` to trust forwarding headers only from explicit L7 CIDRs).
 - **Optional Path-Prefix Stripping (`-proxy-strip` or `strip:`):** Pass `-proxy-strip` globally (or prefix an individual rule with `strip:/api/=https://api.example.com`) to rewrite `/api/users?page=2` → `/users?page=2` upstream (Nginx trailing-slash `proxy_pass` behavior).
 - **Active Health Checks & Safe Failover:** Multi-backend pools support `-lb-strategy round-robin` (default) or `least-conn`, passive dial failover strictly on bodyless idempotent requests before any response byte is written, and background `-lb-health-path /healthz` probes.
 
 ### Live browser reload (`-watch`) & OS-trusted local HTTPS (`-https` + `zerven trust`)
 
 - **`zerven ./docs -watch`** watches the served directory using pure-stdlib file `mtime`/size fingerprinting and injects a RAM-only Server-Sent Events (`/__zerven_reload`) listener into HTML responses (no disk writes, no `fsnotify` dependency), refreshing open browser tabs on save.
-- **`zerven trust` + `zerven ./dist -spa -https`** creates a unique per-machine local Root CA (`~/.zerven/ca-cert.pem`, `0600` private key) and installs it into the OS trust store (`zerven untrust` removes it)—so `-https` sessions mint a 30-day **ECDSA P-256** leaf certificate in RAM covering `localhost`, `*.localhost`, `127.0.0.1`, `::1`, and active LAN Wi-Fi IPs for Chrome, Safari, Edge, Brave, and `curl` (note: Firefox uses its own NSS trust database unless `security.enterprise_roots.enabled` is enabled). Inside read-only `FROM scratch` containers, `-https` falls back automatically to an ephemeral RAM-only CA.
+- **`zerven trust` + `zerven ./dist -spa -https`** creates a unique per-machine local Root CA (`~/.zerven/ca-cert.pem`, `0600` private key) and installs it into the OS trust store (`zerven untrust` removes it)—so `-https` sessions mint 30-day **ECDSA P-256** leaf certificates in RAM covering `localhost`, `*.localhost`, `127.0.0.1`, `::1`, active LAN Wi-Fi IPs, and configured `"sites"` virtual hosts (including on-demand SNI signing across `SIGHUP` reloads and `308` HTTP→HTTPS redirects when plaintext HTTP is sent to the HTTPS port) for Chrome, Safari, Edge, Brave, and `curl` (note: Firefox uses its own NSS trust database unless `security.enterprise_roots.enabled` is enabled). Inside read-only `FROM scratch` containers, `-https` falls back automatically to an ephemeral RAM-only CA.
 
 ---
 
@@ -193,7 +194,7 @@ Startup messages keep their usual text format.
 Run **`zerven init`** inside any Vite, Next.js static export, Astro, Create React App, Angular, or static HTML project directory to generate a starter `Dockerfile`, `.dockerignore`, and `zerven.json`—or copy [examples/Dockerfile.spa](examples/Dockerfile.spa) directly:
 
 ```dockerfile
-FROM ghcr.io/lwangapatrick/zerven:v2.0.3 AS zerven-bin
+FROM ghcr.io/lwangapatrick/zerven:v2.1.0 AS zerven-bin
 
 FROM node:24-alpine AS build-spa
 WORKDIR /app
@@ -218,19 +219,19 @@ ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8
 
 ## 4. Supply-Chain Verification & Reproducible Benchmark Reference Run
 
-`zerven`'s primary case is **operational footprint & supply-chain reduction** (`FROM scratch`, `0` OS packages, `0` third-party Go modules). The table below reports **one single-machine reproducible reference run** on Apple M3 Pro / Docker Desktop 29.3.1 generated via [`./benchmarks/shootout.sh --compare-docker`](benchmarks/shootout.sh) (full methodology, caveats, and reproduction commands in **[benchmarks/REFERENCE_RESULTS.md](benchmarks/REFERENCE_RESULTS.md)**):
+`zerven`'s primary case is **operational footprint & supply-chain reduction** (`FROM scratch`, `0` OS packages, `0` third-party Go modules). The table below reports **one single-machine reproducible reference run** on Apple M3 Pro / Docker Desktop 29.10.2 generated via [`./benchmarks/shootout.sh --compare-docker`](benchmarks/shootout.sh) (full methodology, caveats, and reproduction commands in **[benchmarks/REFERENCE_RESULTS.md](benchmarks/REFERENCE_RESULTS.md)**):
 
-| Single-Run Reference Comparison (`zerven v2.0.3`, 2 Jan 2027, Apple M3 Pro, macOS Docker Desktop 29.3.1, identical SPA assets) | `zerven v2.0.3` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
+| Single-Run Reference Comparison (`zerven v2.1.0`, 2 Jan 2027, Apple M3 Pro, macOS Docker Desktop 29.10.2, identical SPA assets) | `zerven v2.1.0` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
 | :--- | :--- | :--- | :--- |
-| **Container image size (including built SPA)** | **`8.80 MB`** | `65.82 MB` (`7.5×`) | `60.23 MB` (`6.8×`) |
+| **Container image size (including built SPA)** | **`8.92 MB`** | `65.82 MB` (`7.4×`) | `60.23 MB` (`6.8×`) |
 | **OS packages / shell / third-party dependencies** | **`0` OS pkgs · `0` `go.mod` deps** | Alpine + `/bin/sh` + C libs | Alpine + `/bin/sh` + Go deps |
-| **Container cold-start to first `200 OK`** | **`246 ms`** (`40 ms` native binary) | `293 ms` | `380 ms` |
-| **Idle container memory (`docker stats`)** | **`5.27 MiB`** | `14.99 MiB` | `16.61 MiB` |
-| **Post-load container memory** | `19.56 MiB` | **`16.10 MiB`** | `42.76 MiB` |
-| **Small HTML (`/index.html`, `ab -n 20000 -c 64 -k`)** | `25,762 req/s` (`p50=2ms`, `p99=8ms`) | **`43,575 req/s`** (`p50=1ms`, `p99=4ms`) | `29,509 req/s` (`p50=2ms`, `p99=7ms`) |
-| **Pre-compressed JS (`.gz` sidecar, `324 B`)** | `25,070 req/s` (`p50=2ms`, `p99=9ms`) | **`47,910 req/s`** (`p50=1ms`, `p99=4ms`) | `29,739 req/s` (`p50=2ms`, `p99=6ms`) |
+| **Container cold-start to first `200 OK`** | `173 ms` (`67 ms` native binary) | **`136 ms`** | `194 ms` |
+| **Idle container memory (`docker stats`)** | **`5.97 MiB`** | `12.67 MiB` | `15.78 MiB` |
+| **Post-load container memory** | `22.64 MiB` | **`13.91 MiB`** | `37.94 MiB` |
+| **Small HTML (`/index.html`, `ab -n 20000 -c 64 -k`)** | `34,047 req/s` (`p50=2ms`, `p99=5ms`) | **`57,624 req/s`** (`p50=1ms`, `p99=3ms`) | `33,866 req/s` (`p50=2ms`, `p99=5ms`) |
+| **Pre-compressed JS (`.gz` sidecar, `324 B`)** | `30,418 req/s` (`p50=2ms`, `p99=7ms`) | **`51,926 req/s`** (`p50=1ms`, `p99=4ms`) | `35,853 req/s` (`p50=2ms`, `p99=5ms`) |
 
-*(Note: Multi-worker C `nginx` wins raw synthetic single-file `req/s` and post-load RSS; `zerven` trades peak synthetic throughput — while keeping `p50 = 2ms` and zero-copy `sendfile` — for a `7.5×` smaller `FROM scratch` image, `2.8×` lower idle RAM, `os.OpenRoot` inode confinement, zero shell/`envsubst`, and SPA-native chunk `404` + runtime env injection.)*
+*(Note: Multi-worker C `nginx` wins raw synthetic single-file `req/s`, cold-start jitter, and post-load RSS; `zerven` trades peak C throughput — while keeping `p50 = 2ms`, matching Caddy throughput, and preserving zero-copy `sendfile` — for a `7.4×` smaller `FROM scratch` image, `2.1×` lower idle RAM, `os.OpenRoot` inode confinement, zero shell/`envsubst`, and SPA-native chunk `404` + multi-page runtime env injection.)*
 
 Every official `ghcr.io/lwangapatrick/zerven` multi-arch `FROM scratch` release image carries a cryptographic **SLSA Build Provenance Attestation** verifiable with the GitHub CLI:
 
