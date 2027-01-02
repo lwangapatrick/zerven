@@ -27,6 +27,8 @@ type ServeOptions struct {
 	EnableCORS             bool
 	HeaderPolicy           *httpx.HeaderPolicy
 	FoldedPath             string
+	ClientIP               string
+	SiteNotFound           func(w http.ResponseWriter, r *http.Request, foldedPath, clientIP string)
 	NotFoundHandler        func(http.ResponseWriter, *http.Request)
 	EnableCompression      bool
 	AllowDotfiles          bool
@@ -48,6 +50,10 @@ func (o ServeOptions) foldedPath() string {
 }
 
 func (o ServeOptions) writeNotFound(w http.ResponseWriter, r *http.Request) {
+	if o.SiteNotFound != nil {
+		o.SiteNotFound(w, r, o.foldedPath(), o.ClientIP)
+		return
+	}
 	if o.NotFoundHandler != nil {
 		o.NotFoundHandler(w, r)
 		return
@@ -275,15 +281,17 @@ func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.
 // before conditional headers are evaluated so every distinct byte representation emits its own RFC 9110 validator.
 func negotiateRepresentation(r *http.Request, staticRoot *os.Root, relPath string, fi fs.FileInfo, compressible bool) (
 	hasSidecar bool,
-	scCand EncodingCandidate,
+	scCand httpx.EncodingSpec,
 	scRel string,
 	scInfo fs.FileInfo,
 	useLiveGzip bool,
 	etag string,
 ) {
 	if compressible {
+		neg := httpx.NegotiateEncodings(r)
 		var gzipAccepted bool
-		for _, cand := range AcceptedEncodings(r) {
+		for i := 0; i < neg.Len; i++ {
+			cand := neg.Items[i]
 			if cand.Name == "gzip" {
 				gzipAccepted = true
 			}
@@ -361,15 +369,7 @@ func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root
 			_ = scFile.Close()
 		}
 		// Sidecar changed/disappeared concurrently: recompute fallback representation validator.
-		useLiveGzip = false
-		if compressible && fi.Size() >= MinGzipBytes {
-			for _, cand := range AcceptedEncodings(r) {
-				if cand.Name == "gzip" {
-					useLiveGzip = true
-					break
-				}
-			}
-		}
+		useLiveGzip = compressible && fi.Size() >= MinGzipBytes && httpx.AcceptsGzip(r)
 	}
 
 	if rng := r.Header.Get("Range"); rng != "" {
@@ -447,8 +447,10 @@ func ServeStaticErrorDocument(w http.ResponseWriter, r *http.Request, staticRoot
 			rClone.Header.Del("Range")
 			rNoRange = rClone
 		}
+		neg := httpx.NegotiateEncodings(rNoRange)
 		var gzipAccepted bool
-		for _, cand := range AcceptedEncodings(rNoRange) {
+		for i := 0; i < neg.Len; i++ {
+			cand := neg.Items[i]
 			if cand.Name == "gzip" {
 				gzipAccepted = true
 			}

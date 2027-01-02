@@ -17,13 +17,18 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lwangapatrick/zerven/v2/internal/httpx"
 )
 
-const localRootCAMaxLifetime = 825 * 24 * time.Hour
+const (
+	localRootCAMaxLifetime = 825 * 24 * time.Hour
+	maxDynamicLeafCache    = 64
+)
 
 // ErrUnsafeCAKeyPermissions is returned when ~/.zerven/ca-key.pem is non-regular or group/world-readable.
 var ErrUnsafeCAKeyPermissions = errors.New("unsafe local CA private key permissions")
@@ -280,39 +285,37 @@ func detectLocalIPs() (allIPs []net.IP, lanIPv4s []string) {
 	return allIPs, lanIPv4s
 }
 
-// GenerateEphemeralTLSConfig mints a fresh 30-day in-memory ECDSA P-256 leaf
-// certificate covering `localhost`, `*.localhost`, `127.0.0.1`, `::1`, the valid
-// machine hostname, and active LAN IPs, signed by the machine's local Root CA.
-func GenerateEphemeralTLSConfig() (*tls.Config, EphemeralCertInfo, error) {
-	ca, err := loadOrCreateLocalCA(false)
-	if err != nil {
-		return nil, EphemeralCertInfo{}, err
+func isActiveLocalInterfaceIP(target net.IP) bool {
+	if target == nil {
+		return false
 	}
+	if target.IsLoopback() {
+		return true
+	}
+	ips, _ := detectLocalIPs()
+	for _, ip := range ips {
+		if ip.Equal(target) {
+			return true
+		}
+	}
+	return false
+}
 
+func signEphemeralLeaf(ca *localCA, commonName string, dnsNames []string, ips []net.IP) (tls.Certificate, *x509.Certificate, error) {
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, EphemeralCertInfo{}, fmt.Errorf("generate leaf ECDSA P-256 key: %w", err)
+		return tls.Certificate{}, nil, fmt.Errorf("generate leaf ECDSA P-256 key: %w", err)
 	}
 	serialNumber, err := randomSerial()
 	if err != nil {
-		return nil, EphemeralCertInfo{}, fmt.Errorf("generate leaf certificate serial: %w", err)
+		return tls.Certificate{}, nil, fmt.Errorf("generate leaf certificate serial: %w", err)
 	}
-
-	dnsNames := []string{"localhost", "*.localhost"}
-	if host, hostErr := os.Hostname(); hostErr == nil {
-		host = strings.TrimSpace(host)
-		if !strings.EqualFold(host, "localhost") && httpx.IsValidSANHostname(host) {
-			dnsNames = append(dnsNames, host)
-		}
-	}
-	ips, lanIPs := detectLocalIPs()
-
 	now := time.Now().UTC()
 	leafTmpl := &x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
 			Organization: []string{"zerven local dev"},
-			CommonName:   "localhost",
+			CommonName:   commonName,
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              now.Add(30 * 24 * time.Hour),
@@ -324,27 +327,120 @@ func GenerateEphemeralTLSConfig() (*tls.Config, EphemeralCertInfo, error) {
 		DNSNames:              dnsNames,
 		IPAddresses:           ips,
 	}
-
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, ca.Cert, &leafKey.PublicKey, ca.Key)
 	if err != nil {
-		return nil, EphemeralCertInfo{}, fmt.Errorf("sign leaf X.509 certificate: %w", err)
+		return tls.Certificate{}, nil, fmt.Errorf("sign leaf X.509 certificate: %w", err)
+	}
+	parsedLeaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		return tls.Certificate{}, nil, fmt.Errorf("parse signed leaf X.509 certificate: %w", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{leafDER, ca.Cert.Raw},
+		PrivateKey:  leafKey,
+		Leaf:        parsedLeaf,
+	}, parsedLeaf, nil
+}
+
+// EphemeralCAIssuer manages local-dev `-https` certificates signed in RAM by the machine's
+// local Root CA (`~/.zerven`), serving a pre-minted boot certificate on the zero-lock fast
+// path and dynamically minting bounded-LRU ECDSA P-256 leaf certificates on demand strictly
+// for configured `"sites"` virtual hosts (including ones added via SIGHUP reload) and
+// newly acquired active local network interface IPs (e.g. Wi-Fi roaming).
+type EphemeralCAIssuer struct {
+	ca            *localCA
+	bootCert      tls.Certificate
+	bootExact     map[string]bool
+	bootWildcards map[string]bool // keyed by ".domain.tld"
+	bootIPs       map[string]bool
+
+	mu               sync.RWMutex
+	allowedExact     map[string]bool
+	allowedWildcards map[string]bool
+	leafCache        map[string]*tls.Certificate
+}
+
+// NewEphemeralCAIssuer initializes the local Root CA, mints the boot certificate covering
+// localhost, *.localhost, machine hostname, active LAN IPs, and initial sitePatterns, and
+// returns the issuer, ready-to-serve *tls.Config, and boot EphemeralCertInfo.
+func NewEphemeralCAIssuer(sitePatterns ...string) (*EphemeralCAIssuer, *tls.Config, EphemeralCertInfo, error) {
+	ca, err := loadOrCreateLocalCA(false)
+	if err != nil {
+		return nil, nil, EphemeralCertInfo{}, err
 	}
 
-	sum := sha256.Sum256(leafDER)
+	dnsSeen := map[string]bool{"localhost": true, "*.localhost": true}
+	dnsNames := []string{"localhost", "*.localhost"}
+	if host, hostErr := os.Hostname(); hostErr == nil {
+		host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+		if !strings.EqualFold(host, "localhost") && httpx.IsValidSANHostname(host) && !dnsSeen[host] {
+			dnsSeen[host] = true
+			dnsNames = append(dnsNames, host)
+		}
+	}
+
+	ips, lanIPs := detectLocalIPs()
+	ipSeen := make(map[string]bool, len(ips))
+	for _, ip := range ips {
+		ipSeen[ip.String()] = true
+	}
+
+	sortedPatterns := append([]string(nil), sitePatterns...)
+	sort.Strings(sortedPatterns)
+	for _, rawP := range sortedPatterns {
+		norm, pErr := httpx.NormalizeSitePattern(rawP)
+		if pErr != nil {
+			continue
+		}
+		if ip := net.ParseIP(norm); ip != nil {
+			if !ipSeen[ip.String()] {
+				ipSeen[ip.String()] = true
+				ips = append(ips, ip)
+			}
+			continue
+		}
+		if !dnsSeen[norm] {
+			dnsSeen[norm] = true
+			dnsNames = append(dnsNames, norm)
+		}
+	}
+
+	bootCert, parsedLeaf, err := signEphemeralLeaf(ca, "localhost", dnsNames, ips)
+	if err != nil {
+		return nil, nil, EphemeralCertInfo{}, err
+	}
+
+	bootExact := make(map[string]bool, len(dnsNames))
+	bootWildcards := make(map[string]bool)
+	for _, d := range dnsNames {
+		if strings.HasPrefix(d, "*.") {
+			bootWildcards[d[1:]] = true
+		} else {
+			bootExact[d] = true
+		}
+	}
+
+	issuer := &EphemeralCAIssuer{
+		ca:            ca,
+		bootCert:      bootCert,
+		bootExact:     bootExact,
+		bootWildcards: bootWildcards,
+		bootIPs:       ipSeen,
+		leafCache:     make(map[string]*tls.Certificate),
+	}
+	issuer.SetAllowedSitePatterns(sitePatterns)
+
+	sum := sha256.Sum256(parsedLeaf.Raw)
 	var fpParts [16]string
 	for i := 0; i < 16; i++ {
 		fpParts[i] = fmt.Sprintf("%02X", sum[i])
 	}
 
-	tlsCert := tls.Certificate{
-		Certificate: [][]byte{leafDER, ca.Cert.Raw},
-		PrivateKey:  leafKey,
-	}
-
 	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{tlsCert},
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"h2", "http/1.1"},
+		Certificates:   []tls.Certificate{bootCert},
+		GetCertificate: issuer.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"h2", "http/1.1"},
 	}
 
 	info := EphemeralCertInfo{
@@ -355,5 +451,131 @@ func GenerateEphemeralTLSConfig() (*tls.Config, EphemeralCertInfo, error) {
 		IPAddresses:       ips,
 		LANIPs:            lanIPs,
 	}
-	return tlsCfg, info, nil
+	return issuer, tlsCfg, info, nil
+}
+
+// SetAllowedSitePatterns updates the dynamic `"sites"` hostnames eligible for on-demand
+// local-CA leaf issuance (called at boot and after atomic SIGHUP configuration reloads).
+func (e *EphemeralCAIssuer) SetAllowedSitePatterns(patterns []string) {
+	if e == nil {
+		return
+	}
+	exact := make(map[string]bool, len(patterns))
+	wild := make(map[string]bool)
+	for _, raw := range patterns {
+		norm, err := httpx.NormalizeSitePattern(raw)
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(norm, "*.") {
+			wild[norm[1:]] = true
+		} else {
+			exact[norm] = true
+		}
+	}
+	e.mu.Lock()
+	e.allowedExact = exact
+	e.allowedWildcards = wild
+	e.mu.Unlock()
+}
+
+func (e *EphemeralCAIssuer) coveredByBoot(host string) bool {
+	if e.bootExact[host] || e.bootIPs[host] {
+		return true
+	}
+	if dot := strings.IndexByte(host, '.'); dot > 0 {
+		if e.bootWildcards[host[dot:]] {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsHost reports whether host (normalized bare hostname or IP) is covered by the boot
+// certificate, active local network interface IPs, or configured `"sites"` patterns.
+func (e *EphemeralCAIssuer) AllowsHost(rawHost string) bool {
+	if e == nil {
+		return false
+	}
+	host := httpx.NormalizeHostHeader(rawHost)
+	if host == "" {
+		return false
+	}
+	if e.coveredByBoot(host) {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return isActiveLocalInterfaceIP(ip)
+	}
+	if host != "localhost" && !httpx.IsValidSANHostname(host) {
+		return false
+	}
+	e.mu.RLock()
+	ok := e.allowedExact[host]
+	if !ok {
+		if dot := strings.IndexByte(host, '.'); dot > 0 {
+			ok = e.allowedWildcards[host[dot:]]
+		}
+	}
+	e.mu.RUnlock()
+	return ok
+}
+
+// GetCertificate implements crypto/tls GetCertificate, returning the pre-minted boot
+// certificate on the zero-lock fast path or minting/caching an on-demand ECDSA P-256 leaf
+// strictly for allowed `"sites"` virtual hosts and active local interface IPs.
+func (e *EphemeralCAIssuer) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if e == nil {
+		return nil, errors.New("ephemeral CA issuer is nil")
+	}
+	var target string
+	if hello != nil && hello.ServerName != "" {
+		target = httpx.NormalizeHostHeader(hello.ServerName)
+	}
+	if target == "" && hello != nil && hello.Conn != nil && hello.Conn.LocalAddr() != nil {
+		if h, _, err := net.SplitHostPort(hello.Conn.LocalAddr().String()); err == nil {
+			if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil && !ip.IsUnspecified() {
+				target = ip.String()
+			}
+		}
+	}
+	if target == "" || e.coveredByBoot(target) || !e.AllowsHost(target) {
+		return &e.bootCert, nil
+	}
+
+	now := time.Now().UTC()
+	e.mu.RLock()
+	cached := e.leafCache[target]
+	e.mu.RUnlock()
+	if cached != nil && cached.Leaf != nil && now.Before(cached.Leaf.NotAfter.Add(-time.Hour)) {
+		return cached, nil
+	}
+
+	var dns []string
+	var ips []net.IP
+	if ip := net.ParseIP(target); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		dns = []string{target}
+	}
+	minted, _, err := signEphemeralLeaf(e.ca, target, dns, ips)
+	if err != nil {
+		return &e.bootCert, nil
+	}
+
+	e.mu.Lock()
+	if len(e.leafCache) >= maxDynamicLeafCache {
+		clear(e.leafCache)
+	}
+	e.leafCache[target] = &minted
+	e.mu.Unlock()
+	return &minted, nil
+}
+
+// GenerateEphemeralTLSConfig mints a fresh 30-day in-memory ECDSA P-256 leaf
+// certificate covering `localhost`, `*.localhost`, `127.0.0.1`, `::1`, the valid
+// machine hostname, active LAN IPs, and optional sitePatterns, signed by the machine's local Root CA.
+func GenerateEphemeralTLSConfig(sitePatterns ...string) (*tls.Config, EphemeralCertInfo, error) {
+	_, tlsCfg, info, err := NewEphemeralCAIssuer(sitePatterns...)
+	return tlsCfg, info, err
 }

@@ -3,11 +3,13 @@ package tlsutil
 import (
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -132,6 +134,11 @@ func (cr *CertReloader) reloadNow(initial bool) error {
 		cr.nextCheckNano.Store(time.Now().Add(cr.checkInterval).UnixNano())
 		return fmt.Errorf("load TLS keypair (%q, %q): %w", cr.certPath, cr.keyPath, err)
 	}
+	if pair.Leaf == nil && len(pair.Certificate) > 0 {
+		if leaf, pErr := x509.ParseCertificate(pair.Certificate[0]); pErr == nil {
+			pair.Leaf = leaf
+		}
+	}
 
 	cr.mu.Lock()
 	cr.cert = &pair
@@ -246,4 +253,39 @@ func (s *MultiCertSelector) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Cer
 		return s.defaultCert.GetCertificate(hello)
 	}
 	return nil, errors.New("no matching SNI TLS certificate configured")
+}
+
+func certCoversHost(cert *tls.Certificate, host string) bool {
+	if cert == nil || cert.Leaf == nil || host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return cert.Leaf.VerifyHostname(host) == nil
+	}
+	return cert.Leaf.VerifyHostname(host) == nil
+}
+
+// AllowsHost reports whether rawHost is explicitly configured as a site key on s or
+// matches the X.509 SANs/CommonName of the selected certificate.
+func (s *MultiCertSelector) AllowsHost(rawHost string) bool {
+	if s == nil {
+		return false
+	}
+	host := httpx.NormalizeHostHeader(rawHost)
+	if host == "" {
+		return false
+	}
+	if _, ok := s.exact[host]; ok {
+		return true
+	}
+	if dot := strings.IndexByte(host, '.'); dot > 0 {
+		if _, ok := s.wildcards[host[dot:]]; ok {
+			return true
+		}
+	}
+	cert, err := s.GetCertificate(&tls.ClientHelloInfo{ServerName: host})
+	if err != nil || cert == nil {
+		return false
+	}
+	return certCoversHost(cert, host)
 }

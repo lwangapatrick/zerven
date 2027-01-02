@@ -11,8 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -54,64 +52,15 @@ func IsSidecarPath(relClean string) bool {
 // AcceptedEncodings parses Accept-Encoding (RFC 9110) and returns client-accepted
 // encodings ordered by descending quality `q`, breaking ties by smallest wire size (`br > zstd > gzip`).
 func AcceptedEncodings(r *http.Request) []EncodingCandidate {
-	if r.Header.Get("Range") != "" {
+	neg := httpx.NegotiateEncodings(r)
+	if neg.Len == 0 {
 		return nil
 	}
-	ae := r.Header.Get("Accept-Encoding")
-	if ae == "" {
-		return nil
+	out := make([]EncodingCandidate, neg.Len)
+	for i := 0; i < neg.Len; i++ {
+		it := neg.Items[i]
+		out[i] = EncodingCandidate{Name: it.Name, Ext: it.Ext, Q: it.Q, Prio: it.Prio}
 	}
-
-	weights := map[string]float64{}
-	wildcardQ := -1.0
-
-	for _, part := range strings.Split(ae, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		tokens := strings.Split(part, ";")
-		enc := strings.ToLower(strings.TrimSpace(tokens[0]))
-		q := 1.0
-		for _, param := range tokens[1:] {
-			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
-			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
-				if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
-					q = parsed
-				}
-			}
-		}
-		if enc == "*" {
-			wildcardQ = q
-			continue
-		}
-		weights[enc] = q
-	}
-
-	specs := []EncodingCandidate{
-		{Name: "br", Ext: ".br", Prio: 3},
-		{Name: "zstd", Ext: ".zst", Prio: 2},
-		{Name: "gzip", Ext: ".gz", Prio: 1},
-	}
-
-	var out []EncodingCandidate
-	for _, sp := range specs {
-		q, explicit := weights[sp.Name]
-		if !explicit && wildcardQ > 0 {
-			q = wildcardQ
-		}
-		if q > 0 {
-			sp.Q = q
-			out = append(out, sp)
-		}
-	}
-
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Q != out[j].Q {
-			return out[i].Q > out[j].Q
-		}
-		return out[i].Prio > out[j].Prio
-	})
 	return out
 }
 

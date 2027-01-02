@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -27,16 +28,17 @@ var (
 
 // ServerRuntime manages the HTTP handler and background resources for a single site or multi-vhost router.
 type ServerRuntime struct {
-	Handler    http.Handler
-	drainMu    sync.Mutex
-	draining   bool
-	inflight   int64
-	drainCond  *sync.Cond
-	limiter    *ingress.RateLimiter
-	pools      []*proxy.UpstreamPool
-	watcher    *static.FileWatcher
-	staticRoot *os.Root
-	children   []*ServerRuntime
+	Handler     http.Handler
+	hostMatcher func(host string) bool
+	drainMu     sync.Mutex
+	draining    bool
+	inflight    int64
+	drainCond   *sync.Cond
+	limiter     *ingress.RateLimiter
+	pools       []*proxy.UpstreamPool
+	watcher     *static.FileWatcher
+	staticRoot  *os.Root
+	children    []*ServerRuntime
 }
 
 func (sr *ServerRuntime) tryAcquireRequest() bool {
@@ -99,6 +101,18 @@ func (sr *ServerRuntime) Close() {
 	sr.draining = true
 	sr.drainMu.Unlock()
 	sr.closeResources()
+}
+
+// AllowsHost reports whether normalized host is routable by this runtime (all hosts when
+// single-site or when a fallback site exists, or configured exact/wildcard `"sites"` otherwise).
+func (sr *ServerRuntime) AllowsHost(rawHost string) bool {
+	if sr == nil {
+		return false
+	}
+	if sr.hostMatcher == nil {
+		return true
+	}
+	return sr.hostMatcher(httpx.NormalizeHostHeader(rawHost))
 }
 
 func (sr *ServerRuntime) closeResources() {
@@ -221,9 +235,25 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 		unmatchedHandler.ServeHTTP(w, r)
 	})
 
+	hostMatcher := func(host string) bool {
+		if host == "" {
+			return false
+		}
+		if _, ok := exact[host]; ok {
+			return true
+		}
+		if dot := strings.IndexByte(host, '.'); dot > 0 {
+			if _, ok := wildcards[host[dot:]]; ok {
+				return true
+			}
+		}
+		return fallback != nil
+	}
+
 	return &ServerRuntime{
-		Handler:  router,
-		children: children,
+		Handler:     router,
+		hostMatcher: hostMatcher,
+		children:    children,
 	}, nil
 }
 
@@ -248,6 +278,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 	}
 
 	pools, err := proxy.ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy, cfg.ProxyStrip, func(up *proxy.UpstreamPool) {
+		up.EnableCompression = cfg.EnableCompression
 		up.HeaderPolicy = headerPolicy
 		up.TrustedNets = sp.TrustedNets
 		up.MaxBodyBytes = cfg.MaxBodyBytes
@@ -262,8 +293,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 
 	limiter := ingress.NewRateLimiter(cfg.RatePerSec, cfg.RateBurst, cfg.TrustProxy, sp.TrustedNets...)
 
-	var envJSAsset *static.InMemoryAsset
-	var envIndexAsset *static.InMemoryAsset
+	var envBundle *static.RuntimeEnvBundle
 	var inlineEnvScriptTag string
 	if strings.TrimSpace(cfg.EnvPrefix) != "" {
 		envSource := cfg.Environ
@@ -272,18 +302,18 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		}
 		pubEnv := static.CollectPublicEnvWithLog(cfg.EnvPrefix, envSource, !cfg.Quiet)
 		var rawIndexHTML []byte
-		var hasIndexHTML bool
+		var indexInfo fs.FileInfo
 		if hasStaticRoot {
-			if idxFile, _, _, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
+			if idxFile, _, idxFi, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
 				if b, readErr := io.ReadAll(idxFile); readErr == nil {
 					rawIndexHTML = b
-					hasIndexHTML = true
+					indexInfo = idxFi
 				}
 				_ = idxFile.Close()
 			}
 		}
 		var envErr error
-		envJSAsset, envIndexAsset, envErr = static.BuildRuntimeEnvBundleFromHTML(rawIndexHTML, hasIndexHTML, cfg.EnvGlobal, pubEnv)
+		envBundle, envErr = static.NewRuntimeEnvBundle(rawIndexHTML, indexInfo, cfg.EnvGlobal, pubEnv)
 		if envErr != nil {
 			closeStaticRoot()
 			limiter.Close()
@@ -292,8 +322,8 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 			}
 			return nil, envErr
 		}
-		if envJSAsset != nil {
-			inlineEnvScriptTag = "<script>" + strings.TrimSpace(string(envJSAsset.Raw)) + "</script>"
+		if envBundle != nil {
+			inlineEnvScriptTag = envBundle.InlineScriptTag
 		}
 	}
 
@@ -333,6 +363,9 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 						}
 					}
 				} else if rel404, fi404, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, root404CanonicalPath); ok {
+					if envBundle != nil && envBundle.ServeHTMLWithinRoot(w, r, staticRoot, rel404, fi404, "no-cache", http.StatusNotFound, "custom-404", headerPolicy, foldedPath, cfg.EnableCompression) {
+						return
+					}
 					errOpts := static.ServeOptions{
 						EnableCORS:             cfg.EnableCORS,
 						HeaderPolicy:           headerPolicy,
@@ -355,7 +388,8 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 			EnableCORS:             cfg.EnableCORS,
 			HeaderPolicy:           headerPolicy,
 			FoldedPath:             foldedPath,
-			NotFoundHandler:        func(w http.ResponseWriter, r *http.Request) { writeSiteNotFound(w, r, foldedPath, clientIP) },
+			ClientIP:               clientIP,
+			SiteNotFound:           writeSiteNotFound,
 			EnableCompression:      cfg.EnableCompression,
 			AllowDotfiles:          cfg.AllowDotfiles,
 			StreamWriteIdleTimeout: cfg.StreamWriteIdleTimeout,
@@ -392,8 +426,75 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		Rewrites:      sp.Rewrites,
 	}
 
+	writeCleanURLAuthDenied := func(w http.ResponseWriter, r *http.Request, foldedHTML string, dec ingress.AuthDecision) {
+		headerPolicy.Apply(w.Header(), r, foldedHTML, false)
+		w.Header().Set("Cache-Control", "no-store")
+		if dec.TooManyRequests {
+			retry := dec.RetryAfterSecs
+			if retry < 1 {
+				retry = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			httpx.SetNote(w, "429-auth-throttle")
+			http.Error(w, "429 too many authentication attempts", http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="zerven", charset="UTF-8"`)
+		httpx.SetNote(w, "401-basic-auth")
+		http.Error(w, "401 unauthorized", http.StatusUnauthorized)
+	}
+
+	serveHTMLFileEntry := func(w http.ResponseWriter, r *http.Request, rel string, fi fs.FileInfo, cacheCtrl, extraNote, foldedPath, clientIP string, serveOpts static.ServeOptions) {
+		if cfg.Watch {
+			if f, openedFi, ok := static.OpenSameInodeInRoot(staticRoot, rel, fi); ok && openedFi.Mode().IsRegular() {
+				defer func() { _ = f.Close() }()
+				if extraNote != "" {
+					httpx.SetNote(w, extraNote)
+				}
+				serveWatchHTML(w, r, f, foldedPath, clientIP)
+				return
+			}
+			writeSiteNotFound(w, r, foldedPath, clientIP)
+			return
+		}
+		if envBundle != nil && envBundle.ServeHTMLWithinRoot(w, r, staticRoot, rel, fi, cacheCtrl, http.StatusOK, extraNote, headerPolicy, foldedPath, cfg.EnableCompression) {
+			return
+		}
+		if extraNote != "" {
+			httpx.SetNote(w, extraNote)
+		}
+		static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, cacheCtrl, serveOpts)
+	}
+
+	tryServeCleanHTML := func(w http.ResponseWriter, r *http.Request, cp ingress.CanonicalPath, foldedPath, clientIP string, serveOpts static.ServeOptions) bool {
+		clean := cp.Clean()
+		if clean == "/" || cp.HasTrailingSlash() || path.Ext(clean) != "" {
+			return false
+		}
+		htmlCP := ingress.CleanPath(clean + ".html")
+		if !cfg.AllowDotfiles && ingress.IsBlockedDotPath(htmlCP) {
+			return false
+		}
+		htmlRel, htmlFi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, htmlCP)
+		if !ok {
+			return false
+		}
+		if sp.AuthGuard != nil {
+			dec := sp.AuthGuard.AuthorizeIngress(r, htmlCP, clientIP)
+			if !dec.Authorized {
+				writeCleanURLAuthDenied(w, r, ingress.FoldPathForScopeMatch(htmlCP.Clean()), dec)
+				return true
+			}
+			if dec.MatchedScope && dec.User != "" {
+				httpx.SetAccessIdentity(w, "", "", dec.User)
+			}
+		}
+		serveHTMLFileEntry(w, r, htmlRel, htmlFi, "no-cache", "clean-html", foldedPath, clientIP, serveOpts)
+		return true
+	}
+
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cfg.HTTPS {
+		if sp.SuppressHSTS || cfg.HTTPS {
 			r = httpx.WithSuppressedHSTS(r)
 		}
 		ing, handled := gate.Admit(w, r)
@@ -439,13 +540,13 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 			return
 		}
 
-		if cleanPath == "/__env.js" && envJSAsset != nil {
-			envJSAsset.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
+		if cleanPath == "/__env.js" && envBundle != nil && envBundle.JSAsset != nil {
+			envBundle.JSAsset.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
 			return
 		}
 
-		if (cleanPath == "/" || cleanPath == "/index.html") && envIndexAsset != nil && !cfg.Watch {
-			envIndexAsset.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
+		if (cleanPath == "/" || cleanPath == "/index.html") && envBundle != nil && envBundle.RootIndex != nil && !cfg.Watch {
+			envBundle.RootIndex.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
 			return
 		}
 
@@ -473,17 +574,13 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		if rel, fi, ok := static.StatWithinRoot(staticRoot, rootReal, cp); ok {
 			if fi.Mode().IsRegular() {
 				lower := strings.ToLower(cleanPath)
-				if cfg.Watch && (strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")) {
-					if f, openedFi, ok := static.OpenSameInodeInRoot(staticRoot, rel, fi); ok && openedFi.Mode().IsRegular() {
-						defer func() { _ = f.Close() }()
-						serveWatchHTML(w, r, f, foldedPath, clientIP)
-						return
-					}
-					writeSiteNotFound(w, r, foldedPath, clientIP)
+				isHTML := strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")
+				if isHTML {
+					serveHTMLFileEntry(w, r, rel, fi, "no-cache", "", foldedPath, clientIP, serveOpts)
 					return
 				}
 				cc := "public, max-age=3600"
-				if strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, "/version.json") {
+				if strings.HasSuffix(lower, "/version.json") {
 					cc = "no-cache"
 				}
 				if cleanPath == "/version.json" {
@@ -493,7 +590,14 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				return
 			}
 			if fi.IsDir() {
+				indexCP := ingress.CleanPath(path.Join(cleanPath, "index.html"))
+				idxRel, idxFi, hasIdx := static.StatRegularFileWithinRoot(staticRoot, rootReal, indexCP)
 				if cleanPath != "/" && !cp.HasTrailingSlash() {
+					// Next.js / Astro / VitePress sibling layout (`out/blog.html` + `out/blog/post.html` without `out/blog/index.html`):
+					// serve `blog.html` directly instead of redirecting `301 -> /blog/` into a missing directory index.
+					if !hasIdx && !cfg.DirListing && tryServeCleanHTML(w, r, cp, foldedPath, clientIP, serveOpts) {
+						return
+					}
 					target := cleanPath + "/"
 					httpx.SetNote(w, fmt.Sprintf("redirect:%d->%s", http.StatusMovedPermanently, target))
 					if r.URL.RawQuery != "" {
@@ -504,25 +608,24 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 					w.WriteHeader(http.StatusMovedPermanently)
 					return
 				}
-				indexCP := ingress.CleanPath(path.Join(cleanPath, "index.html"))
-				if cfg.Watch {
-					if idxFile, _, _, hasIdx := static.OpenRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
-						defer func() { _ = idxFile.Close() }()
-						serveWatchHTML(w, r, idxFile, foldedPath, clientIP)
-						return
-					}
-				} else if idxRel, idxFi, hasIdx := static.StatRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
-					static.ServeStaticFile(w, r, staticRoot, nil, idxRel, idxFi, "no-cache", serveOpts)
+				if hasIdx {
+					serveHTMLFileEntry(w, r, idxRel, idxFi, "no-cache", "", foldedPath, clientIP, serveOpts)
 					return
 				}
 				if cfg.DirListing {
 					if dirFile, openedFi, ok := static.OpenSameInodeInRoot(staticRoot, rel, fi); ok && openedFi.IsDir() {
 						defer func() { _ = dirFile.Close() }()
-						static.RenderDirectoryListingWithPolicy(w, r, dirFile, cp, headerPolicy, cfg.AllowDotfiles, serveOpts.NotFoundHandler)
+						static.RenderDirectoryListingWithPolicy(w, r, dirFile, cp, headerPolicy, cfg.AllowDotfiles, func(w http.ResponseWriter, r *http.Request) {
+							writeSiteNotFound(w, r, foldedPath, clientIP)
+						})
 						return
 					}
 				}
 			}
+		}
+
+		if tryServeCleanHTML(w, r, cp, foldedPath, clientIP, serveOpts) {
+			return
 		}
 
 		if cfg.SPAMode && !static.IsNonHTMLStaticAssetPath(cp) {
@@ -534,9 +637,9 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 					return
 				}
 			}
-			if envIndexAsset != nil {
+			if envBundle != nil && envBundle.RootIndex != nil {
 				httpx.SetNote(w, "spa-fallback")
-				envIndexAsset.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
+				envBundle.RootIndex.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
 				return
 			}
 			if idxRel, idxFi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {

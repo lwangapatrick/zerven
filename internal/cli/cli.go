@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -361,11 +362,16 @@ func Run(args []string) int {
 			GetCertificate: rr.GetCertificate,
 		}
 	} else if cfg.HTTPS {
-		tlsCfg, certInfo, tlsErr := tlsutil.GenerateEphemeralTLSConfig()
+		var siteHosts []string
+		for k := range cfg.Sites {
+			siteHosts = append(siteHosts, k)
+		}
+		issuer, tlsCfg, certInfo, tlsErr := tlsutil.NewEphemeralCAIssuer(siteHosts...)
 		if tlsErr != nil {
 			log.Printf("ephemeral https setup failed: %v", tlsErr)
 			return 1
 		}
+		rr.SetEphemeralIssuer(issuer)
 		scheme = "https"
 		srv.TLSConfig = tlsCfg
 		ephemeralInfo = &certInfo
@@ -430,7 +436,12 @@ func Run(args []string) int {
 		}
 		var serveErr error
 		if useCertSelector || cfg.HTTPS {
-			serveErr = srv.ListenAndServeTLS("", "")
+			rawLn, lnErr := net.Listen("tcp", listenAddr)
+			if lnErr != nil {
+				errCh <- lnErr
+				return
+			}
+			serveErr = srv.ServeTLS(tlsutil.WrapPlainHTTPRedirectListener(rawLn, rr.AllowsTLSRedirectHost), "", "")
 		} else {
 			serveErr = srv.ListenAndServe()
 		}

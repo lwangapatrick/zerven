@@ -146,3 +146,58 @@ func TestHeaderPolicyValidationAndPrecedence(t *testing.T) {
 		t.Fatalf("non-wildcard Access-Control-Allow-Origin must append Vary: Origin, got %+v", hAPI)
 	}
 }
+
+func TestZeroAllocAcceptEncodingAndCompressibleMediaTypes(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip;q=0.8, deflate, br;q=1.0, zstd;q=0.9")
+
+	allocs := testing.AllocsPerRun(200, func() {
+		neg := NegotiateEncodings(req)
+		if neg.Len != 3 || neg.Items[0].Name != "br" || neg.Items[1].Name != "zstd" || neg.Items[2].Name != "gzip" {
+			t.Fatalf("unexpected order: %+v", neg)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("NegotiateEncodings allocated %.2f objects/op, want exact 0", allocs)
+	}
+
+	reqDisabled := httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	reqDisabled.Header.Set("Accept-Encoding", "gzip;q=0, *;q=0")
+	if AcceptsGzip(reqDisabled) {
+		t.Fatal("gzip;q=0 must not accept gzip")
+	}
+
+	if got := WeakenETag(`"v1-json"`); got != `W/"v1-json"` {
+		t.Fatalf("WeakenETag strong = %q, want W/\"v1-json\"", got)
+	}
+	if got := WeakenETag(`W/"already-weak"`); got != `W/"already-weak"` {
+		t.Fatalf("WeakenETag weak = %q", got)
+	}
+
+	for _, yes := range []string{
+		"application/json",
+		"application/json; charset=utf-8",
+		"application/problem+json",
+		"application/vnd.api+json",
+		"text/html; charset=utf-8",
+		"text/plain",
+		"image/svg+xml",
+	} {
+		if !IsCompressibleContentType(yes) {
+			t.Errorf("IsCompressibleContentType(%q) = false, want true", yes)
+		}
+	}
+	for _, no := range []string{
+		"",
+		"text/event-stream",
+		"text/event-stream; charset=utf-8",
+		"image/png",
+		"video/mp4",
+		"application/octet-stream",
+		"application/wasm",
+	} {
+		if IsCompressibleContentType(no) {
+			t.Errorf("IsCompressibleContentType(%q) = true, want false", no)
+		}
+	}
+}
