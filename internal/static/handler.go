@@ -59,7 +59,6 @@ func StatWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPat
 	needsExact := RootNeedsExactNamesInRoot(staticRoot, rootKey)
 
 	var parentMod time.Time
-	var haveParentMod bool
 	parentRel := "."
 	rem := rel
 	for {
@@ -90,13 +89,12 @@ func StatWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPat
 		}
 
 		if needsExact {
-			if !haveParentMod {
+			if parentRel == "." {
 				rootFi, rErr := staticRoot.Lstat(".")
 				if rErr != nil || !rootFi.IsDir() {
 					return "", nil, false
 				}
 				parentMod = rootFi.ModTime()
-				haveParentMod = true
 			}
 			if !DirHasExactNameInRoot(staticRoot, rootKey, parentRel, parentMod, comp) {
 				return "", nil, false
@@ -111,7 +109,6 @@ func StatWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPat
 		}
 		parentRel = curRel
 		parentMod = lfi.ModTime()
-		haveParentMod = true
 	}
 
 	fi, err := staticRoot.Lstat(".")
