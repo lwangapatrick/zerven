@@ -144,7 +144,7 @@ func (pc *plainHTTPPeekConn) handlePlainHTTP(initial []byte) (handled bool, repl
 	buf := make([]byte, 0, 512)
 	buf = append(buf, initial...)
 
-	_ = pc.Conn.SetDeadline(time.Now().Add(plainHTTPReadTimeout))
+	_ = pc.SetDeadline(time.Now().Add(plainHTTPReadTimeout))
 
 	var tmp [512]byte
 	for !bytes.Contains(buf, []byte("\r\n\r\n")) && !bytes.Contains(buf, []byte("\n\n")) {
@@ -182,7 +182,7 @@ func (pc *plainHTTPPeekConn) handlePlainHTTP(initial []byte) (handled bool, repl
 	}
 	if headerEnd < 0 {
 		writeRawHTTPStatus(pc.Conn, false, "HTTP/1.1 400 Bad Request", "", "bad request\n")
-		_ = pc.Conn.Close()
+		_ = pc.Close()
 		return true, nil
 	}
 
@@ -190,7 +190,7 @@ func (pc *plainHTTPPeekConn) handlePlainHTTP(initial []byte) (handled bool, repl
 	reqParts := strings.Split(lines[0], " ")
 	if len(reqParts) != 3 || !strings.HasPrefix(reqParts[2], "HTTP/1.") {
 		writeRawHTTPStatus(pc.Conn, false, "HTTP/1.1 400 Bad Request", "", "bad request\n")
-		_ = pc.Conn.Close()
+		_ = pc.Close()
 		return true, nil
 	}
 	method, rawTarget := reqParts[0], reqParts[1]
@@ -199,7 +199,7 @@ func (pc *plainHTTPPeekConn) handlePlainHTTP(initial []byte) (handled bool, repl
 	cleanPath, rawQuery, pathOK := sanitizePlainRedirectPath(rawTarget)
 	if !pathOK {
 		writeRawHTTPStatus(pc.Conn, headOnly, "HTTP/1.1 400 Bad Request", "", "bad request\n")
-		_ = pc.Conn.Close()
+		_ = pc.Close()
 		return true, nil
 	}
 
@@ -214,13 +214,13 @@ func (pc *plainHTTPPeekConn) handlePlainHTTP(initial []byte) (handled bool, repl
 	}
 	if hostCount != 1 || rawHost == "" {
 		writeRawHTTPStatus(pc.Conn, headOnly, "HTTP/1.1 400 Bad Request", "", "bad request\n")
-		_ = pc.Conn.Close()
+		_ = pc.Close()
 		return true, nil
 	}
 	for i := 0; i < len(rawHost); i++ {
 		if rawHost[i] <= 0x20 || rawHost[i] >= 0x7f || rawHost[i] == '/' || rawHost[i] == '\\' {
 			writeRawHTTPStatus(pc.Conn, headOnly, "HTTP/1.1 400 Bad Request", "", "bad request\n")
-			_ = pc.Conn.Close()
+			_ = pc.Close()
 			return true, nil
 		}
 	}
@@ -229,12 +229,12 @@ func (pc *plainHTTPPeekConn) handlePlainHTTP(initial []byte) (handled bool, repl
 	validHostSyntax := bareHost == "localhost" || net.ParseIP(bareHost) != nil || httpx.IsValidSANHostname(bareHost)
 	if !validHostSyntax {
 		writeRawHTTPStatus(pc.Conn, headOnly, "HTTP/1.1 400 Bad Request", "", "bad request\n")
-		_ = pc.Conn.Close()
+		_ = pc.Close()
 		return true, nil
 	}
 	if pc.allowHost != nil && !pc.allowHost(bareHost) {
 		writeRawHTTPStatus(pc.Conn, headOnly, "HTTP/1.1 421 Misdirected Request", "", "421 misdirected request (unconfigured host)\n")
-		_ = pc.Conn.Close()
+		_ = pc.Close()
 		return true, nil
 	}
 
@@ -250,7 +250,7 @@ func (pc *plainHTTPPeekConn) handlePlainHTTP(initial []byte) (handled bool, repl
 		location += "?" + rawQuery
 	}
 	writeRawHTTPStatus(pc.Conn, headOnly, "HTTP/1.1 308 Permanent Redirect", "Location: "+location+"\r\n", "308 permanent redirect\n")
-	_ = pc.Conn.Close()
+	_ = pc.Close()
 	return true, nil
 }
 

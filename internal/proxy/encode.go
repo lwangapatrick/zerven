@@ -75,7 +75,7 @@ func shouldWrapProxyGzip(enableComp, isUpgrade bool, r *http.Request) bool {
 }
 
 func (pw *proxyGzipResponseWriter) startGzip() {
-	h := pw.ResponseWriter.Header()
+	h := pw.Header()
 	h.Del("Content-Length")
 	h.Set("Content-Encoding", "gzip")
 	if etag := h.Get("ETag"); etag != "" {
@@ -96,7 +96,7 @@ func (pw *proxyGzipResponseWriter) WriteHeader(code int) {
 	pw.headerSeen = true
 	pw.statusCode = code
 
-	h := pw.ResponseWriter.Header()
+	h := pw.Header()
 	ineligibleStatus := code < 200 ||
 		code == http.StatusNoContent ||
 		code == http.StatusPartialContent ||
@@ -185,7 +185,7 @@ func (pw *proxyGzipResponseWriter) Flush() {
 func (pw *proxyGzipResponseWriter) Close() {
 	switch pw.mode {
 	case gzipModeBuffered:
-		h := pw.ResponseWriter.Header()
+		h := pw.Header()
 		h.Set("Content-Length", strconv.Itoa(len(pw.lookahead)))
 		pw.mode = gzipModePassthrough
 		pw.ResponseWriter.WriteHeader(pw.statusCode)

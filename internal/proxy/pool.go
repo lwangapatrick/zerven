@@ -649,9 +649,6 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		maxAttempts = len(p.nodes)
 	}
 
-	if r.Method == http.MethodHead && p.EnableCompression && !upgrade {
-		// On HEAD responses with compressible Content-Type, advertise Vary: Accept-Encoding in ModifyResponse.
-	}
 	useProxyGzip := shouldWrapProxyGzip(p.EnableCompression, upgrade, r)
 
 	excluded := make(map[*upstreamNode]bool, len(p.nodes))
