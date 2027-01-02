@@ -31,6 +31,7 @@ type SitePlan struct {
 	ImmutablePrefixes []ingress.RoutePrefix
 	ProxyPrefixes     []ingress.RoutePrefix
 	Rewrites          []ingress.RewriteRule
+	IPACL             *ingress.IPAccessControl
 	AuthGuard         *ingress.BasicAuthGuard
 	HeaderPolicy      *httpx.HeaderPolicy
 }
@@ -217,6 +218,11 @@ func CompileSingleSitePlan(scope string, cfg Config, allowProxyOnly, emitRuntime
 		return nil, nil, err
 	}
 
+	ipACL, err := ingress.ParseIPAccessControl(cfg.IPACLSpecs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s%w", scope, err)
+	}
+
 	authGuard, err := ingress.ParseBasicAuthGuard(cfg.BasicAuthSpecs, emitRuntimeLogs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s%w", scope, err)
@@ -245,6 +251,7 @@ func CompileSingleSitePlan(scope string, cfg Config, allowProxyOnly, emitRuntime
 		ImmutablePrefixes: immutablePrefixes,
 		ProxyPrefixes:     proxyPrefixes,
 		Rewrites:          rewrites,
+		IPACL:             ipACL,
 		AuthGuard:         authGuard,
 		HeaderPolicy:      headerPolicy,
 	}, warnings, nil
@@ -372,14 +379,31 @@ func CompileServerPlan(cfg Config, emitRuntimeLogs bool) (*ServerPlan, []string,
 	}, warnings, nil
 }
 
-// InspectConfig validates cfg purely (plus TLS keypair readability) without spawning background goroutines.
+// InspectConfig validates cfg purely (plus TLS keypair readability and leaf expiry) without spawning background goroutines.
 func InspectConfig(cfg Config) ([]string, error) {
 	_, warnings, err := CompileServerPlan(cfg, false)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := BuildCertSelector(cfg, time.Hour); err != nil {
+	sel, err := BuildCertSelector(cfg, time.Hour)
+	if err != nil {
 		return nil, err
+	}
+	if sel != nil {
+		now := time.Now().UTC()
+		for _, ci := range sel.CertificateExpiries() {
+			if now.After(ci.NotAfter) {
+				return warnings, fmt.Errorf("tls-cert %q (site %q) expired at %s", ci.CertPath, ci.Site, ci.NotAfter.UTC().Format(time.RFC3339))
+			}
+			// Warn on production certificates (total lifetime >= 7 days) expiring within 14 days.
+			if ci.NotAfter.Sub(ci.NotBefore) >= 7*24*time.Hour {
+				rem := ci.NotAfter.Sub(now)
+				if rem < 14*24*time.Hour {
+					warnings = append(warnings, fmt.Sprintf("tls-cert %q (site %q) expires in %.1f days (%s)",
+						ci.CertPath, ci.Site, rem.Hours()/24.0, ci.NotAfter.UTC().Format(time.RFC3339)))
+				}
+			}
+		}
 	}
 	return warnings, nil
 }

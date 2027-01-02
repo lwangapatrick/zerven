@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ type exportedJSONConfig struct {
 	ProxyTimeout     string                        `json:"proxy-timeout,omitempty"`
 	LBStrategy       string                        `json:"lb-strategy,omitempty"`
 	Rewrite          []string                      `json:"rewrite,omitempty"`
+	IPACL            []string                      `json:"ip-acl,omitempty"`
 	Rate             float64                       `json:"rate,omitempty"`
 	Burst            int                           `json:"burst,omitempty"`
 	MaxConns         int                           `json:"max-conns,omitempty"`
@@ -297,7 +299,8 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		case "index", "ssl_protocols", "ssl_prefer_server_ciphers", "ssl_session_cache", "ssl_session_timeout", "ssl_session_tickets", "ssl_ciphers", "ssl_dhparam",
 			"proxy_http_version", "proxy_buffering", "proxy_request_buffering", "proxy_set_header", "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout",
 			"proxy_next_upstream", "proxy_next_upstream_tries", "proxy_next_upstream_timeout",
-			"open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses", "open_file_cache_errors":
+			"open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses", "open_file_cache_errors",
+			"allow", "deny":
 			auditCommonDirective(res, st, &httpDefaults, "/", upstreams, connZones, nil)
 		case "map", "geo", "split_clients":
 			auditManualSubtree(res, st,
@@ -466,6 +469,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 			}
 		}
 		dst.Rewrite = src.Rewrite
+		dst.IPACL = src.IPACL
 		if src.Burst > dst.Burst {
 			dst.Burst = src.Burst
 		}
@@ -658,18 +662,43 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 			}
 			rawAddr := st.Args[1]
 			isDown := false
-			hasExtraOpts := false
+			isBackup := false
+			weight := 1
+			hasUnsupportedOpts := false
+			badWeight := false
 			for _, opt := range st.Args[2:] {
-				if opt == "down" {
+				switch {
+				case opt == "down":
 					isDown = true
-				} else {
-					hasExtraOpts = true
+				case opt == "backup":
+					isBackup = true
+				case strings.HasPrefix(opt, "weight="):
+					w, wErr := strconv.Atoi(strings.TrimPrefix(opt, "weight="))
+					if wErr != nil || w < 1 || w > proxy.MaxUpstreamWeight {
+						badWeight = true
+					} else {
+						weight = w
+					}
+				default:
+					hasUnsupportedOpts = true
 				}
+			}
+			if badWeight {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+					fmt.Sprintf("invalid upstream weight parameter in %q (expected 1..%d)", strings.Join(st.Args, " "), proxy.MaxUpstreamWeight))
+				continue
 			}
 			if isDown {
 				res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
 					fmt.Sprintf("omitted server %q marked 'down' in upstream %q", rawAddr, poolName))
 				continue
+			}
+			modSuffix := ""
+			if weight > 1 {
+				modSuffix += fmt.Sprintf(";weight=%d", weight)
+			}
+			if isBackup {
+				modSuffix += ";backup"
 			}
 			if strings.HasPrefix(rawAddr, "unix:") {
 				parsedUnix, uErr := proxy.ParseUpstreamTarget(rawAddr, 0)
@@ -682,10 +711,11 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 				if parsedUnix.TargetURL.Path != "" {
 					unixSpec += ":" + parsedUnix.TargetURL.Path
 				}
+				unixSpec += modSuffix
 				up.servers = append(up.servers, unixSpec)
-				if hasExtraOpts {
+				if hasUnsupportedOpts {
 					res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, unixSpec,
-						"upstream weight/backup/max_fails parameters are not replicated; zerven uses active '-lb-health-path' probes and dial failover over Unix domain sockets")
+						"custom max_fails/fail_timeout parameters use zerven's built-in max_fails=2 hysteresis and '-lb-health-path' probes")
 				} else {
 					res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, unixSpec,
 						fmt.Sprintf("added Unix domain socket backend to upstream pool %q", poolName))
@@ -696,10 +726,11 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 			if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
 				addr = "http://" + addr
 			}
+			addr += modSuffix
 			up.servers = append(up.servers, addr)
-			if hasExtraOpts {
+			if hasUnsupportedOpts {
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, addr,
-					"upstream weight/backup/max_fails parameters are not replicated; zerven uses active '-lb-health-path' probes and dial failover")
+					"custom max_fails/fail_timeout parameters use zerven's built-in max_fails=2 hysteresis and '-lb-health-path' probes")
 			} else {
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, addr,
 					fmt.Sprintf("added backend to upstream pool %q", poolName))

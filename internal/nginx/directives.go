@@ -31,6 +31,9 @@ func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string
 	sv.cfg.Root = httpDefaults.Root
 	sv.cfg.Quiet = httpDefaults.Quiet
 	sv.cfg.ProxyTimeout = httpDefaults.ProxyTimeout
+	if len(httpDefaults.IPACL) > 0 {
+		sv.cfg.IPACL = append([]string(nil), httpDefaults.IPACL...)
+	}
 
 	sv.serverItemIdx = len(res.Items)
 	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConverted, "virtual-host", "parsed server block")
@@ -744,9 +747,35 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "basic-auth",
 			"do NOT drop authentication: generate PBKDF2 hashes with 'zerven hash-password <user>' and add to \"basic-auth\" in zerven.json")
 
-	case "auth_request", "allow", "deny", "satisfy":
+	case "allow", "deny":
+		if cfg != nil && len(st.Args) == 2 {
+			target := strings.TrimSpace(st.Args[1])
+			if !strings.HasPrefix(strings.ToLower(target), "unix:") {
+				rule := name + " " + target
+				prefixOK := true
+				if locPrefix != "" && locPrefix != "/" {
+					if rp, pErr := ingress.ParseRoutePrefix(locPrefix); pErr == nil {
+						rule = rp.Clean() + "/=" + rule
+					} else {
+						prefixOK = false
+					}
+				}
+				if prefixOK {
+					if _, aclErr := ingress.ParseIPAccessControl([]string{rule}); aclErr == nil {
+						cfg.IPACL = append(cfg.IPACL, rule)
+						res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("ip-acl=%q", rule),
+							"translated ordered IPv4/IPv6/CIDR access rule (evaluated against resolved ClientIdentity honoring trusted-proxies)")
+						return
+					}
+				}
+			}
+		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			fmt.Sprintf("access-control directive %q is NOT translated — enforce IP/subrequest auth at your firewall or upstream API before switching", name))
+			fmt.Sprintf("unsupported %q target (zerven supports IPv4, IPv6, CIDR, or 'all')", name))
+
+	case "auth_request", "satisfy":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			fmt.Sprintf("access-control directive %q is NOT translated — enforce subrequest/combined auth at your upstream API before switching", name))
 
 	case "client_max_body_size":
 		if cfg != nil && len(st.Args) >= 2 {
@@ -1006,21 +1035,27 @@ func convertProxyPass(locPrefix, rawTarget string, upstreams map[string]parsedUp
 	var targets []string
 	if up, ok := upstreams[u.Host]; ok && len(up.servers) > 0 {
 		for _, srv := range up.servers {
-			if u.Scheme == "https" && strings.HasPrefix(srv, "http://") {
-				srv = "https://" + strings.TrimPrefix(srv, "http://")
+			baseSrv := srv
+			modTail := ""
+			if semi := strings.IndexByte(srv, ';'); semi >= 0 {
+				baseSrv = srv[:semi]
+				modTail = srv[semi:]
+			}
+			if u.Scheme == "https" && strings.HasPrefix(baseSrv, "http://") {
+				baseSrv = "https://" + strings.TrimPrefix(baseSrv, "http://")
 			}
 			if hasReplacementURI && u.Path != "/" {
-				if strings.HasPrefix(srv, "unix:") {
-					baseUnix, pErr := proxy.ParseUpstreamTarget(srv, 0)
+				if strings.HasPrefix(baseSrv, "unix:") {
+					baseUnix, pErr := proxy.ParseUpstreamTarget(baseSrv, 0)
 					if pErr == nil {
 						joined := strings.TrimRight(baseUnix.TargetURL.Path, "/") + "/" + strings.TrimLeft(strings.TrimRight(u.Path, "/"), "/")
-						srv = "unix:" + baseUnix.SocketPath + ":" + joined
+						baseSrv = "unix:" + baseUnix.SocketPath + ":" + joined
 					}
 				} else {
-					srv = strings.TrimRight(srv, "/") + u.Path
+					baseSrv = strings.TrimRight(baseSrv, "/") + u.Path
 				}
 			}
-			targets = append(targets, srv)
+			targets = append(targets, baseSrv+modTail)
 		}
 	} else {
 		base := u.Scheme + "://" + u.Host

@@ -90,6 +90,16 @@ func (rr *ReloadableRuntime) makeMetricsContext() *runtimeMetricsContext {
 			snap.ConnLimitRejections += rr.retiredConnRejects.Load()
 			snap.StaticCacheHits += rr.retiredCacheHits.Load()
 			snap.StaticCacheMisses += rr.retiredCacheMisses.Load()
+			if sel := rr.activeCert.Load(); sel != nil {
+				now := time.Now().UTC()
+				for _, ci := range sel.CertificateExpiries() {
+					snap.TLSCertificates = append(snap.TLSCertificates, httpx.TLSCertMetricPoint{
+						Site:          ci.Site,
+						NotAfterUnix:  ci.NotAfter.UTC().Unix(),
+						DaysRemaining: ci.NotAfter.Sub(now).Hours() / 24.0,
+					})
+				}
+			}
 			return snap
 		},
 	}

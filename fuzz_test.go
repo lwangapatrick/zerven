@@ -94,6 +94,7 @@ func FuzzConvertNginxString(f *testing.F) {
 		`server { rewrite ^/old/(.*)$ /new/$1 permanent; add_header X-Custom "1"; }`,
 		`http { upstream app { server unix:/run/app.sock; } server { listen 80; location /.well-known/acme-challenge/ { root /var/www/certbot; } return 301 https://$host$request_uri; } server { listen 443 ssl; ssl_certificate /etc/ssl/c.pem; ssl_certificate_key /etc/ssl/k.pem; location /api/ { proxy_pass http://app/; proxy_read_timeout 180s; } } }`,
 		`http { limit_conn_zone $binary_remote_addr zone=addr:10m; open_file_cache max=1000; upstream u { ip_hash; server 127.0.0.1:9001; } server { listen 80; root /srv/www; limit_conn addr 20; error_page 500 502 503 504 /50x.html; location /api/ { proxy_pass http://u/; proxy_next_upstream error timeout http_503; } location /status { stub_status; } } }`,
+		`http { upstream canary { least_conn; server 127.0.0.1:9001 weight=9; server 127.0.0.1:9002 weight=1; server 127.0.0.1:9009 backup; } server { listen 80; allow 10.0.0.0/8; deny all; location /admin/ { allow 10.99.0.0/16; deny all; proxy_pass http://canary/; } } }`,
 	} {
 		f.Add(seed)
 	}
