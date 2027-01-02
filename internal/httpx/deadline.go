@@ -49,19 +49,37 @@ type SlidingWriteDeadlineWriter struct {
 
 // NewSlidingWriteDeadlineWriter wraps w so response progress refreshes the socket write deadline by timeout.
 func NewSlidingWriteDeadlineWriter(w http.ResponseWriter, timeout time.Duration) http.ResponseWriter {
-	if timeout <= 0 {
+	return NewSlidingWriteDeadlineWriterWithInitial(w, timeout, timeout)
+}
+
+// NewSlidingWriteDeadlineWriterWithInitial sets an initial pre-header socket write deadline
+// (e.g. accommodating a longer upstream `proxy-timeout` while waiting for first response headers)
+// and switches to streamTimeout sliding refreshes once response headers/bytes begin streaming.
+func NewSlidingWriteDeadlineWriterWithInitial(w http.ResponseWriter, initialTimeout, streamTimeout time.Duration) http.ResponseWriter {
+	if streamTimeout <= 0 && initialTimeout <= 0 {
 		return w
+	}
+	if streamTimeout <= 0 {
+		streamTimeout = initialTimeout
+	}
+	if initialTimeout < streamTimeout {
+		initialTimeout = streamTimeout
 	}
 	rc := http.NewResponseController(w)
 	now := time.Now()
-	_ = rc.SetWriteDeadline(now.Add(timeout))
-	step := deadlineRefreshStep(timeout)
+	_ = rc.SetWriteDeadline(now.Add(initialTimeout))
+	step := deadlineRefreshStep(streamTimeout)
+	nextRef := now.Add(step)
+	if initialTimeout > streamTimeout {
+		// Force the first WriteHeader/Write call to tighten the socket write deadline down to streamTimeout.
+		nextRef = now
+	}
 	return &SlidingWriteDeadlineWriter{
 		ResponseWriter: w,
 		rc:             rc,
-		timeout:        timeout,
+		timeout:        streamTimeout,
 		refreshStep:    step,
-		nextRefresh:    now.Add(step),
+		nextRefresh:    nextRef,
 	}
 }
 

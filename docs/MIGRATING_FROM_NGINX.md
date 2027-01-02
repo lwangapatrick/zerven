@@ -12,9 +12,9 @@ zerven from-nginx -strict -out /etc/zerven/zerven.json /etc/nginx/nginx.conf
 sudo zerven validate -strict -config /etc/zerven/zerven.json
 ```
 
-> **What `0 manual-review items` means:** It means no unhandled directives were encountered under the auditor's rules. Always inspect **`CONVERTED WITH DIFFERENCE`** notes (such as single-port listener selection, omitted port-80→HTTPS redirect stubs, `stderr` log destination, Go stdlib TLS 1.2/1.3 cipher defaults, and outbound upstream `Host` alignment) before cutting over live traffic.
+> **What `0 manual-review items` means:** It means no unhandled directives were encountered under the auditor's rules. Always inspect **`CONVERTED WITH DIFFERENCE`** notes (such as single-port primary listener selection, companion `"http-redirect-addr": ":80"` port-80→HTTPS `308` redirect + `"acme-webroot"` translation, `stderr` log destination, Go stdlib TLS 1.2/1.3 cipher defaults, and outbound upstream `Host` alignment) before cutting over live traffic.
 
-**Flagged for `MANUAL REVIEW`:** dynamic modules (`load_module`), embedded scripting (`lua_*`, `*_by_lua_block`, `js_*`, `perl`), `if` / `map` / `geo` / `split_clients` control flow, regex (`~`, `~*`) and `@named` locations, Unix-socket or multi-port listeners, duplicate active `server_name` blocks, access-control & auth rules (`auth_basic` → migrate via `zerven hash-password` + `"basic-auth"`, `auth_request`, `allow`/`deny`, mTLS), response disk caching (`proxy_cache*`), FastCGI/uWSGI/gRPC (`fastcgi_pass`), sticky upstream sessions (`ip_hash`, `sticky`), custom response/upstream headers, and any unrecognized NGINX directive.
+**Flagged for `MANUAL REVIEW`:** dynamic modules (`load_module`), embedded scripting (`lua_*`, `*_by_lua_block`, `js_*`, `perl`), `if` / `map` / `geo` / `split_clients` control flow, regex (`~`, `~*`) and `@named` locations, Unix-socket *listeners* (`listen unix:...`; Unix-socket *upstreams* `server unix:/run/app.sock` and `proxy_pass http://unix:/run/app.sock` convert cleanly), incompatible multi-port active listeners, duplicate active `server_name` blocks, access-control & auth rules (`auth_basic` → migrate via `zerven hash-password` + `"basic-auth"`, `auth_request`, `allow`/`deny`, mTLS), response disk caching (`proxy_cache*`), FastCGI/uWSGI/gRPC (`fastcgi_pass`), sticky upstream sessions (`ip_hash`, `sticky`), dynamic `$variable` headers, and any unrecognized NGINX directive.
 
 ### Middleware & Custom Logic Boundary
 
@@ -115,6 +115,11 @@ sudo zerven service -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd
 sudo systemctl daemon-reload
 sudo systemctl enable --now zerven
 
+#    Or pass -socket to emit zerven.socket + zerven.service using systemd LISTEN_FDS socket activation
+#    (binds :443 and optional :80 in PID 1 with zero Linux capabilities — CapabilityBoundingSet= empty — and zero-drop restarts):
+#    sudo zerven service -socket -config /etc/zerven/zerven.json -addr :443 -out /etc/systemd/system/zerven.service
+#    sudo systemctl daemon-reload && sudo systemctl enable --now zerven.socket
+
 # 3. Reload routes / virtual hosts via SIGHUP (retiring runtime drains in-flight requests for up to 30s;
 #    switching between plain HTTP and HTTPS requires 'systemctl restart zerven' to recreate the listener)
 sudo zerven validate -config /etc/zerven/zerven.json && sudo systemctl reload zerven
@@ -136,7 +141,10 @@ sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/zerven.sh
 | `systemctl reload nginx` (`SIGHUP`) | `systemctl reload zerven` (`kill -HUP <pid>`) |
 | `try_files $uri /index.html;` | `"spa": true` (or `-spa`) |
 | `proxy_pass http://127.0.0.1:8000/;` *(strip prefix)* | `"proxy": ["strip:/api/=http://127.0.0.1:8000"]` |
+| `proxy_pass http://unix:/run/gunicorn.sock:/;` | `"proxy": ["strip:/api/=unix:/run/gunicorn.sock"]` |
 | `proxy_pass http://127.0.0.1:8000;` *(keep prefix)* | `"proxy": ["/api/=http://127.0.0.1:8000"]` |
+| `proxy_read_timeout 180s;` | `"proxy-timeout": "3m0s"` (or `-proxy-timeout 3m`) |
+| `listen 80; location /.well-known/acme-challenge/ { root /var/www/certbot; } return 301 https://...;` | `"http-redirect-addr": ":80", "acme-webroot": "/var/www/certbot"` |
 | `client_max_body_size 10m;` | `"max-body-bytes": 10485760` (or `-max-body-bytes`) |
 | `set_real_ip_from 10.0.0.0/8;` | `"trusted-proxies": ["10.0.0.0/8"]` (or `-trusted-proxies`) |
 | `autoindex on;` | `"list": true` (or `-list`) |

@@ -96,6 +96,7 @@ func Run(args []string) int {
 	untrustFlag := fset.Bool("untrust", false, "Remove local ~/.zerven Root CA from OS/browser trust store and delete CA files (or run: zerven untrust)")
 	validateFlag := fset.Bool("validate", false, "Validate configuration, routes, virtual hosts & TLS certs and exit 0/1 (or run: zerven validate)")
 	serviceFlag := fset.Bool("service", false, "Print a hardened non-root Linux systemd unit file and exit (or run: zerven service)")
+	socketFlag := fset.Bool("socket", false, "With -service: emit companion systemd .socket + zero-capability socket-activated .service units")
 	fromNginxFlag := fset.Bool("from-nginx", false, "Audit & convert nginx.conf file(s) into zerven.json (or run: zerven from-nginx)")
 	strictFlag := fset.Bool("strict", false, "Fail 'zerven from-nginx' on manual-review items (exit 2) or 'zerven validate' on security warnings (exit 1)")
 	hashPasswordFlag := fset.String("hash-password", "", "Generate PBKDF2-SHA256 (600k iter) basic-auth hash for username (reads stdin or ZERVEN_PASSWORD)")
@@ -277,13 +278,49 @@ func Run(args []string) int {
 			return 1
 		}
 		tlsFiles, rootDirs := config.CollectConfigTLSAndRootPaths(svcCfg, *configFlag)
-		unit := scaffold.GenerateSystemdUnit(scaffold.ServiceOptions{
-			BinaryPath: exePath,
-			ConfigPath: *configFlag,
-			ListenAddr: listenAddr,
-			TLSFiles:   tlsFiles,
-			RootDirs:   rootDirs,
-		})
+		unitName := "zerven"
+		if trimmedOut := strings.TrimSpace(*outFlag); trimmedOut != "" {
+			base := filepath.Base(trimmedOut)
+			base = strings.TrimSuffix(base, ".service")
+			base = strings.TrimSuffix(base, ".socket")
+			if base != "" && base != "." {
+				unitName = base
+			}
+		}
+		svcOpts := scaffold.ServiceOptions{
+			BinaryPath:       exePath,
+			ConfigPath:       *configFlag,
+			ListenAddr:       listenAddr,
+			HTTPRedirectAddr: svcCfg.HTTPRedirectAddr,
+			ACMEWebroot:      svcCfg.ACMEWebroot,
+			SocketActivated:  *socketFlag,
+			UnitName:         unitName,
+			TLSFiles:         tlsFiles,
+			RootDirs:         rootDirs,
+		}
+		unit := scaffold.GenerateSystemdUnit(svcOpts)
+		if *socketFlag {
+			sockUnit := scaffold.GenerateSystemdSocketUnit(svcOpts)
+			if trimmedOut := strings.TrimSpace(*outFlag); trimmedOut != "" {
+				svcPath := trimmedOut
+				if strings.HasSuffix(svcPath, ".socket") {
+					svcPath = strings.TrimSuffix(svcPath, ".socket") + ".service"
+				}
+				sockPath := strings.TrimSuffix(svcPath, ".service") + ".socket"
+				if err := os.WriteFile(sockPath, []byte(sockUnit), 0o644); err != nil {
+					log.Printf("write systemd socket unit %q: %v", sockPath, err)
+					return 1
+				}
+				if err := os.WriteFile(svcPath, []byte(unit), 0o644); err != nil {
+					log.Printf("write systemd unit %q: %v", svcPath, err)
+					return 1
+				}
+				fmt.Printf("zerven service: wrote socket-activated systemd units to %s and %s\n", sockPath, svcPath)
+				return 0
+			}
+			fmt.Printf("# --- %s.socket ---\n%s\n# --- %s.service ---\n%s", unitName, sockUnit, unitName, unit)
+			return 0
+		}
 		if strings.TrimSpace(*outFlag) != "" {
 			if err := os.WriteFile(*outFlag, []byte(unit), 0o644); err != nil {
 				log.Printf("write systemd unit %q: %v", *outFlag, err)
@@ -414,10 +451,61 @@ func Run(args []string) int {
 		absRoot = fmt.Sprintf("[%d virtual hosts]", len(cfg.Sites))
 	}
 
-	errCh := make(chan error, 1)
+	inheritedPool, sdErr := ConsumeSystemdListeners()
+	if sdErr != nil {
+		log.Printf("systemd socket activation error: %v", sdErr)
+		return 1
+	}
+	defer inheritedPool.CloseUnused()
+
+	primaryLn, primaryInherited, lnErr := inheritedPool.AcquireTCP(listenAddr, "https", "http", "primary")
+	if lnErr != nil {
+		log.Printf("listen failed: %v", lnErr)
+		return 1
+	}
+
+	effectivePrimaryAddr := listenAddr
+	if primaryLn.Addr() != nil {
+		effectivePrimaryAddr = primaryLn.Addr().String()
+	}
+
+	var redirectSrv *http.Server
+	var redirectLn net.Listener
+	var redirectInherited bool
+	if redirAddr := rr.HTTPRedirectAddr(); redirAddr != "" {
+		var rErr error
+		redirectLn, redirectInherited, rErr = inheritedPool.AcquireTCP(redirAddr, "http-redirect", "redirect")
+		if rErr != nil {
+			_ = primaryLn.Close()
+			log.Printf("http-redirect-addr listen failed (%s): %v", redirAddr, rErr)
+			return 1
+		}
+		redirectSrv = &http.Server{
+			Addr:              redirAddr,
+			Handler:           rr.NewHTTPRedirectHandler(effectivePrimaryAddr),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    1 << 20,
+		}
+	}
+	inheritedPool.CloseUnused()
+
+	errCh := make(chan error, 2)
+	if redirectSrv != nil {
+		go func() {
+			log.Printf("companion HTTP->HTTPS 308 redirect & ACME HTTP-01 listener active on http://%s -> https (%s, acme-webroot=%q, systemd-fd=%v)",
+				redirectLn.Addr().String(), effectivePrimaryAddr, cfg.ACMEWebroot, redirectInherited)
+			if rServeErr := redirectSrv.Serve(redirectLn); rServeErr != nil && !errors.Is(rServeErr, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("http-redirect listener: %w", rServeErr)
+			}
+		}()
+	}
+
 	go func() {
-		log.Printf("zerven v%s serving %s on %s://%s (spa=%v sites=%d watch=%v rate=%.1f/s rewrites=%d pools=%d env=%q)",
-			version.Version, absRoot, scheme, displayAddr, cfg.SPAMode, len(cfg.Sites), cfg.Watch, cfg.RatePerSec, len(cfg.RewriteSpecs), len(cfg.ProxyRules), cfg.EnvPrefix)
+		log.Printf("zerven v%s serving %s on %s://%s (spa=%v sites=%d watch=%v rate=%.1f/s rewrites=%d pools=%d env=%q systemd-fd=%v)",
+			version.Version, absRoot, scheme, displayAddr, cfg.SPAMode, len(cfg.Sites), cfg.Watch, cfg.RatePerSec, len(cfg.RewriteSpecs), len(cfg.ProxyRules), cfg.EnvPrefix, primaryInherited)
 		if ephemeralInfo != nil {
 			portPart := ""
 			if idx := strings.LastIndex(listenAddr, ":"); idx >= 0 {
@@ -436,14 +524,9 @@ func Run(args []string) int {
 		}
 		var serveErr error
 		if useCertSelector || cfg.HTTPS {
-			rawLn, lnErr := net.Listen("tcp", listenAddr)
-			if lnErr != nil {
-				errCh <- lnErr
-				return
-			}
-			serveErr = srv.ServeTLS(tlsutil.WrapPlainHTTPRedirectListener(rawLn, rr.AllowsTLSRedirectHost), "", "")
+			serveErr = srv.ServeTLS(tlsutil.WrapPlainHTTPRedirectListener(primaryLn, rr.AllowsTLSRedirectHost), "", "")
 		} else {
-			serveErr = srv.ListenAndServe()
+			serveErr = srv.Serve(primaryLn)
 		}
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
@@ -453,6 +536,10 @@ func Run(args []string) int {
 	select {
 	case serveErr := <-errCh:
 		log.Printf("listen failed: %v", serveErr)
+		if redirectSrv != nil {
+			_ = redirectSrv.Close()
+		}
+		_ = srv.Close()
 		return 1
 	case <-ctx.Done():
 	}
@@ -460,6 +547,9 @@ func Run(args []string) int {
 	stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if redirectSrv != nil {
+		_ = redirectSrv.Shutdown(shutdownCtx)
+	}
 	_ = srv.Shutdown(shutdownCtx)
 	return 0
 }

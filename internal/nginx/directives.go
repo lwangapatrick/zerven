@@ -6,12 +6,14 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lwangapatrick/zerven/v2/internal/httpx"
 	"github.com/lwangapatrick/zerven/v2/internal/ingress"
+	"github.com/lwangapatrick/zerven/v2/internal/proxy"
 )
 
-func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, httpDefaults exportedJSONConfig) (sv nginxServerIR, isHTTPSRedirectStub bool) {
+func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, httpDefaults exportedJSONConfig) (sv nginxServerIR, isHTTPSRedirectStub bool, stubACMEWebroot string, stubACMEItemIdx int) {
 	sv.listenerKeys = make(map[string]bool)
 	sv.tlsCertItemIdx = -1
 	sv.tlsKeyItemIdx = -1
@@ -19,15 +21,16 @@ func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string
 	sv.line = sb.Line
 
 	if isPurePort80HTTPSRedirectStub(sb.Block) {
-		auditPort80RedirectStubTree(res, sb)
-		return sv, true
+		acmeDir, acmeIdx := auditPort80RedirectStubTree(res, sb)
+		return sv, true, acmeDir, acmeIdx
 	}
 
-	// Inherit HTTP-level `root` and `quiet` immediately; TLS certificates are resolved
+	// Inherit HTTP-level `root`, `quiet`, and `proxy-timeout` immediately; TLS certificates are resolved
 	// below ONLY after inspecting the server's parsed `listen` directives so plain
 	// `listen 80;` blocks never accidentally inherit `tls-cert` and boot HTTPS on port 80!
 	sv.cfg.Root = httpDefaults.Root
 	sv.cfg.Quiet = httpDefaults.Quiet
+	sv.cfg.ProxyTimeout = httpDefaults.ProxyTimeout
 
 	sv.serverItemIdx = len(res.Items)
 	res.addItem(sb.File, sb.Line, sb.Args, NginxStatusConverted, "virtual-host", "parsed server block")
@@ -108,7 +111,76 @@ func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string
 		}
 	}
 
-	return sv, false
+	return sv, false, "", -1
+}
+
+func isHTTPSRedirectReturnStmt(st nginxStmt) bool {
+	return st.Block == nil && len(st.Args) >= 3 && st.Args[0] == "return" &&
+		(st.Args[1] == "301" || st.Args[1] == "302" || st.Args[1] == "307" || st.Args[1] == "308") &&
+		strings.HasPrefix(st.Args[2], "https://")
+}
+
+func isPureACMEChallengeLocationBlock(st nginxStmt) bool {
+	if st.Block == nil || len(st.Args) < 2 {
+		return false
+	}
+	locPrefix, locMod := parseLocationHeader(st.Args[1:])
+	if locMod != "" && locMod != "^~" {
+		return false
+	}
+	if locPrefix != "/.well-known/acme-challenge/" && locPrefix != "/.well-known/acme-challenge" {
+		return false
+	}
+	hasRoot := false
+	for _, inner := range st.Block {
+		if len(inner.Args) == 0 {
+			continue
+		}
+		if inner.Block != nil {
+			return false
+		}
+		switch inner.Args[0] {
+		case "root":
+			if len(inner.Args) != 2 || strings.TrimSpace(inner.Args[1]) == "" || strings.Contains(inner.Args[1], "$") {
+				return false
+			}
+			hasRoot = true
+		case "default_type", "allow":
+			// Standard Certbot / Let's Encrypt ACME challenge snippet directives (`default_type "text/plain";`, `allow all;`).
+			if inner.Args[0] == "allow" && (len(inner.Args) != 2 || inner.Args[1] != "all") {
+				return false
+			}
+		case "try_files":
+			if !isStrict404TryFiles(inner.Args[1:]) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return hasRoot
+}
+
+func isPureRootHTTPSRedirectLocationBlock(st nginxStmt) bool {
+	if st.Block == nil || len(st.Args) < 2 {
+		return false
+	}
+	locPrefix, locMod := parseLocationHeader(st.Args[1:])
+	if locMod != "" || locPrefix != "/" {
+		return false
+	}
+	hasReturn := false
+	for _, inner := range st.Block {
+		if len(inner.Args) == 0 {
+			continue
+		}
+		if isHTTPSRedirectReturnStmt(inner) {
+			hasReturn = true
+		} else {
+			return false
+		}
+	}
+	return hasReturn
 }
 
 func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
@@ -135,29 +207,37 @@ func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
 			if st.Block != nil {
 				return false
 			}
+		case "access_log", "error_log", "server_tokens":
+			if st.Block != nil {
+				return false
+			}
 		case "return":
 			if st.Block != nil {
 				return false
 			}
-			if len(st.Args) >= 3 && (st.Args[1] == "301" || st.Args[1] == "302" || st.Args[1] == "307" || st.Args[1] == "308") && strings.HasPrefix(st.Args[2], "https://") {
+			if isHTTPSRedirectReturnStmt(st) {
 				hasHTTPSReturn = true
 			} else if len(st.Args) == 2 && st.Args[1] == "404" {
 				// Certbot appends `return 404; # managed by Certbot` after `if ($host = ...) { return 301 https://...; }`
 			} else {
 				return false
 			}
+		case "location":
+			if isPureACMEChallengeLocationBlock(st) {
+				continue
+			}
+			if isPureRootHTTPSRedirectLocationBlock(st) {
+				hasHTTPSReturn = true
+				continue
+			}
+			return false
 		case "if":
 			// Only accept Certbot's `if ($host = <domain>) { return 301 https://...; }` check.
 			if len(st.Block) == 0 || !strings.Contains(strings.Join(st.Args[1:], " "), "$host") {
 				return false
 			}
 			for _, inner := range st.Block {
-				if inner.Block != nil {
-					return false
-				}
-				if len(inner.Args) >= 3 && inner.Args[0] == "return" &&
-					(inner.Args[1] == "301" || inner.Args[1] == "302" || inner.Args[1] == "307" || inner.Args[1] == "308") &&
-					strings.HasPrefix(inner.Args[2], "https://") {
+				if isHTTPSRedirectReturnStmt(inner) {
 					hasHTTPSReturn = true
 				} else {
 					return false
@@ -536,9 +616,21 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
 			"custom or disabled proxy_redirect rule requires manual verification against zerven's default Location rewriting")
 
-	case "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout":
+	case "proxy_read_timeout":
+		if cfg != nil && len(st.Args) == 2 {
+			if dur, ok := parseNginxDuration(st.Args[1]); ok && dur > 0 {
+				mergeMaxDurationString(&cfg.ProxyTimeout, dur)
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("proxy-timeout=%q", dur.String()),
+					"translated to site 'proxy-timeout' upstream response-header deadline; active response body chunks use 60s sliding idle deadlines")
+				return
+			}
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"could not parse proxy_read_timeout duration — configure 'proxy-timeout' manually")
+
+	case "proxy_send_timeout", "proxy_connect_timeout":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "",
-			"zerven uses 5s dial timeout & 60s sliding per-chunk write deadlines on proxied streams; verify if custom upstream read/write timeout enforcement is required")
+			"zerven uses 5s dial timeout & 60s sliding per-chunk write deadlines on proxied streams; verify if custom connect/send timeout enforcement is required")
 
 	case "add_header", "expires":
 		joined := strings.ToLower(strings.Join(st.Args[1:], " "))
@@ -749,10 +841,75 @@ func convertNginxRewrite(args []string) (rule string, ambiguous bool) {
 	return regex + "=" + replacement + codeSuffix, false
 }
 
+func parseNginxDuration(raw string) (time.Duration, bool) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if secs <= 0 || secs > 86400*365 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if strings.HasSuffix(s, "d") {
+		days, err := strconv.ParseInt(strings.TrimSuffix(s, "d"), 10, 64)
+		if err != nil || days <= 0 || days > 365 {
+			return 0, false
+		}
+		return time.Duration(days) * 24 * time.Hour, true
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, false
+	}
+	return d, true
+}
+
+func mergeMaxDurationString(dst *string, next time.Duration) {
+	if next <= 0 {
+		return
+	}
+	if *dst != "" {
+		if prev, err := time.ParseDuration(*dst); err == nil && prev >= next {
+			return
+		}
+	}
+	*dst = next.String()
+}
+
 func convertProxyPass(locPrefix, rawTarget string, upstreams map[string]parsedUpstream) (rule, failReason string) {
 	if strings.Contains(rawTarget, "$") {
 		return "", fmt.Sprintf("dynamic variable proxy_pass %q in location %q requires manual routing decision", rawTarget, locPrefix)
 	}
+	if strings.HasPrefix(rawTarget, "http://unix:") {
+		rest := strings.TrimPrefix(rawTarget, "http://unix:")
+		rawURI := ""
+		if colonIdx := strings.IndexByte(rest, ':'); colonIdx >= 0 {
+			rawURI = rest[colonIdx+1:]
+		}
+		parsedUnix, uErr := proxy.ParseUpstreamTarget(rawTarget, 0)
+		if uErr != nil || parsedUnix.HasQuery {
+			return "", fmt.Sprintf("invalid Unix domain socket proxy_pass %q", rawTarget)
+		}
+		hasReplacementURI := rawURI != "" && locPrefix != "/"
+		stripPrefix := hasReplacementURI && rawURI == "/"
+
+		unixSpec := "unix:" + parsedUnix.SocketPath
+		if hasReplacementURI && rawURI != "/" {
+			unixSpec += ":" + strings.TrimRight(rawURI, "/")
+		}
+		normLoc := locPrefix
+		if normLoc != "/" && !strings.HasSuffix(normLoc, "/") && strings.HasSuffix(rawURI, "/") {
+			normLoc += "/"
+		}
+		prefixMod := ""
+		if stripPrefix || (hasReplacementURI && rawURI != "/") {
+			prefixMod = "strip:"
+		}
+		return fmt.Sprintf("%s%s=%s", prefixMod, normLoc, unixSpec), ""
+	}
+
 	u, err := url.Parse(rawTarget)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", fmt.Sprintf("invalid or unsupported proxy_pass URL %q", rawTarget)
@@ -768,7 +925,15 @@ func convertProxyPass(locPrefix, rawTarget string, upstreams map[string]parsedUp
 				srv = "https://" + strings.TrimPrefix(srv, "http://")
 			}
 			if hasReplacementURI && u.Path != "/" {
-				srv = strings.TrimRight(srv, "/") + u.Path
+				if strings.HasPrefix(srv, "unix:") {
+					baseUnix, pErr := proxy.ParseUpstreamTarget(srv, 0)
+					if pErr == nil {
+						joined := strings.TrimRight(baseUnix.TargetURL.Path, "/") + "/" + strings.TrimLeft(strings.TrimRight(u.Path, "/"), "/")
+						srv = "unix:" + baseUnix.SocketPath + ":" + joined
+					}
+				} else {
+					srv = strings.TrimRight(srv, "/") + u.Path
+				}
 			}
 			targets = append(targets, srv)
 		}
