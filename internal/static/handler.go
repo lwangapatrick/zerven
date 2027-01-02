@@ -36,59 +36,128 @@ func IsNonHTMLStaticAssetPath(cp ingress.CanonicalPath) bool {
 	return httpx.IsKnownNonHTMLAssetExt(ext)
 }
 
-func hasNoSymlinkComponentsInRoot(staticRoot *os.Root, rel string) bool {
+// StatWithinRoot resolves cp inside staticRoot (*os.Root) without opening the leaf
+// file descriptor yet, rejecting sidecar URLs, intermediate or leaf symlinks, and
+// case-folded/non-exact component spellings on case-insensitive filesystems.
+func StatWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPath) (string, fs.FileInfo, bool) {
 	if staticRoot == nil {
-		return false
+		return "", nil, false
 	}
-	if rel == "." {
-		return true
+	relClean := cp.Clean()
+	if IsSidecarPath(relClean) {
+		return "", nil, false
 	}
-	prefix := ""
-	for _, comp := range strings.Split(rel, "/") {
+	if relClean == "/" {
+		fi, err := staticRoot.Lstat(".")
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return "", nil, false
+		}
+		return ".", fi, true
+	}
+
+	rel := strings.TrimPrefix(relClean, "/")
+	needsExact := RootNeedsExactNamesInRoot(staticRoot, rootKey)
+
+	var parentMod time.Time
+	var haveParentMod bool
+	parentRel := "."
+	rem := rel
+	for {
+		slash := strings.IndexByte(rem, '/')
+		comp := rem
+		isLast := slash < 0
+		if !isLast {
+			comp = rem[:slash]
+			rem = rem[slash+1:]
+		}
 		if comp == "" || comp == "." {
+			if isLast {
+				break
+			}
 			continue
 		}
-		if prefix == "" {
-			prefix = comp
+
+		var curRel string
+		if parentRel == "." {
+			curRel = comp
 		} else {
-			prefix = prefix + "/" + comp
+			curRel = parentRel + "/" + comp
 		}
-		lfi, err := staticRoot.Lstat(prefix)
+
+		lfi, err := staticRoot.Lstat(curRel)
 		if err != nil || lfi.Mode()&os.ModeSymlink != 0 {
-			return false
+			return "", nil, false
 		}
+
+		if needsExact {
+			if !haveParentMod {
+				rootFi, rErr := staticRoot.Lstat(".")
+				if rErr != nil || !rootFi.IsDir() {
+					return "", nil, false
+				}
+				parentMod = rootFi.ModTime()
+				haveParentMod = true
+			}
+			if !DirHasExactNameInRoot(staticRoot, rootKey, parentRel, parentMod, comp) {
+				return "", nil, false
+			}
+		}
+
+		if isLast {
+			return rel, lfi, true
+		}
+		if !lfi.IsDir() {
+			return "", nil, false
+		}
+		parentRel = curRel
+		parentMod = lfi.ModTime()
+		haveParentMod = true
 	}
-	return true
+
+	fi, err := staticRoot.Lstat(".")
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return "", nil, false
+	}
+	return ".", fi, true
+}
+
+// StatRegularFileWithinRoot resolves cp via StatWithinRoot and verifies it is a regular file.
+func StatRegularFileWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPath) (string, fs.FileInfo, bool) {
+	rel, fi, ok := StatWithinRoot(staticRoot, rootKey, cp)
+	if !ok || !fi.Mode().IsRegular() {
+		return "", nil, false
+	}
+	return rel, fi, true
+}
+
+// OpenSameInodeInRoot opens rel via staticRoot and verifies via f.Stat() + os.SameFile
+// that the opened descriptor refers to the exact same inode inspected by expectedInfo.
+func OpenSameInodeInRoot(staticRoot *os.Root, rel string, expectedInfo fs.FileInfo) (*os.File, fs.FileInfo, bool) {
+	if staticRoot == nil || expectedInfo == nil {
+		return nil, nil, false
+	}
+	f, err := staticRoot.Open(rel)
+	if err != nil {
+		return nil, nil, false
+	}
+	fi, err := f.Stat()
+	if err != nil || !os.SameFile(expectedInfo, fi) {
+		_ = f.Close()
+		return nil, nil, false
+	}
+	return f, fi, true
 }
 
 // OpenWithinRoot opens cp once through staticRoot (*os.Root) and returns the open *os.File,
 // its root-relative `/`-separated name, and f.Stat() FileInfo from that exact descriptor.
 // On ok == true, the caller owns f and must close it.
 func OpenWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPath) (*os.File, string, fs.FileInfo, bool) {
-	if staticRoot == nil {
+	rel, lfi, ok := StatWithinRoot(staticRoot, rootKey, cp)
+	if !ok {
 		return nil, "", nil, false
 	}
-	relClean := cp.Clean()
-	if IsSidecarPath(relClean) {
-		return nil, "", nil, false
-	}
-	rel := "."
-	if relClean != "/" {
-		rel = strings.TrimPrefix(relClean, "/")
-	}
-	if !hasNoSymlinkComponentsInRoot(staticRoot, rel) {
-		return nil, "", nil, false
-	}
-	if RootNeedsExactNamesInRoot(staticRoot, rootKey) && !HasExactOnDiskNamesInRoot(staticRoot, rootKey, rel) {
-		return nil, "", nil, false
-	}
-	f, err := staticRoot.Open(rel)
-	if err != nil {
-		return nil, "", nil, false
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
+	f, fi, ok := OpenSameInodeInRoot(staticRoot, rel, lfi)
+	if !ok {
 		return nil, "", nil, false
 	}
 	return f, rel, fi, true
@@ -96,12 +165,15 @@ func OpenWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPat
 
 // OpenRegularFileWithinRoot opens cp via OpenWithinRoot and verifies it is a regular file.
 func OpenRegularFileWithinRoot(staticRoot *os.Root, rootKey string, cp ingress.CanonicalPath) (*os.File, string, fs.FileInfo, bool) {
-	f, rel, fi, ok := OpenWithinRoot(staticRoot, rootKey, cp)
+	rel, lfi, ok := StatRegularFileWithinRoot(staticRoot, rootKey, cp)
 	if !ok {
 		return nil, "", nil, false
 	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
+	f, fi, ok := OpenSameInodeInRoot(staticRoot, rel, lfi)
+	if !ok || !fi.Mode().IsRegular() {
+		if ok {
+			_ = f.Close()
+		}
 		return nil, "", nil, false
 	}
 	return f, rel, fi, true
@@ -167,8 +239,10 @@ func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.
 	_, _ = io.WriteString(w, "</ul></body></html>\n")
 }
 
-// ServeStaticFile serves rawFile (opened via staticRoot) with ETag, precompressed sidecar negotiation,
+// ServeStaticFile serves relPath within staticRoot with ETag, precompressed sidecar negotiation,
 // pooled live gzip fallback, multi-Range DoS cap, and sliding per-write deadlines.
+// If rawFile is nil, it is lazily opened via OpenSameInodeInRoot only when neither 304 Not Modified
+// nor a precompressed sidecar (.br/.zst/.gz) satisfies the request.
 func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root, rawFile *os.File, relPath string, fi fs.FileInfo, cacheControl string, opts ServeOptions) {
 	h := w.Header()
 	httpx.SetSecurityHeaders(h, r, opts.EnableCORS)
@@ -196,9 +270,9 @@ func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root
 	}
 	outW := httpx.NewSlidingWriteDeadlineWriter(w, writeIdle)
 
+	var gzipAccepted bool
 	if compressible {
 		candidates := AcceptedEncodings(r)
-		gzipAccepted := false
 		for _, cand := range candidates {
 			if cand.Name == "gzip" {
 				gzipAccepted = true
@@ -206,36 +280,22 @@ func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root
 			if staticRoot != nil {
 				scRel := relPath + cand.Ext
 				if lfi, err := staticRoot.Lstat(scRel); err == nil && lfi.Mode().IsRegular() {
-					if scFile, err := staticRoot.Open(scRel); err == nil {
-						scInfo, stErr := scFile.Stat()
-						if stErr == nil && scInfo.Mode().IsRegular() {
-							h.Set("Content-Encoding", cand.Name)
-							h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
-							h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
-							httpx.SetNote(w, cand.Name+"-sidecar")
-							outW.WriteHeader(http.StatusOK)
-							if r.Method != http.MethodHead {
-								_, _ = io.Copy(outW, scFile)
-							}
-							_ = scFile.Close()
-							return
+					if scFile, scInfo, ok := OpenSameInodeInRoot(staticRoot, scRel, lfi); ok && scInfo.Mode().IsRegular() {
+						h.Set("Content-Encoding", cand.Name)
+						h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
+						h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
+						httpx.SetNote(w, cand.Name+"-sidecar")
+						outW.WriteHeader(http.StatusOK)
+						if r.Method != http.MethodHead {
+							_, _ = io.CopyN(outW, scFile, scInfo.Size())
 						}
+						_ = scFile.Close()
+						return
+					} else if ok {
 						_ = scFile.Close()
 					}
 				}
 			}
-		}
-
-		if gzipAccepted && fi.Size() >= MinGzipBytes {
-			h.Set("Content-Encoding", "gzip")
-			h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
-			httpx.SetNote(w, "gzip-live")
-			outW.WriteHeader(http.StatusOK)
-			if r.Method == http.MethodHead {
-				return
-			}
-			_ = StreamLiveGzip(outW, rawFile)
-			return
 		}
 	}
 
@@ -246,6 +306,38 @@ func ServeStaticFile(w http.ResponseWriter, r *http.Request, staticRoot *os.Root
 			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
+	}
+
+	if rawFile == nil {
+		opened, openedInfo, ok := OpenSameInodeInRoot(staticRoot, relPath, fi)
+		if !ok || !openedInfo.Mode().IsRegular() {
+			if ok {
+				_ = opened.Close()
+			}
+			h.Del("ETag")
+			h.Del("Vary")
+			httpx.WriteNotFound(w, r, opts.EnableCORS)
+			return
+		}
+		defer func() { _ = opened.Close() }()
+		rawFile = opened
+		fi = openedInfo
+		h.Set("ETag", fmt.Sprintf(`W/"%x-%x"`, fi.ModTime().UnixNano(), fi.Size()))
+	}
+
+	if compressible && gzipAccepted && fi.Size() >= MinGzipBytes {
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
+		httpx.SetNote(w, "gzip-live")
+		outW.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodHead {
+			return
+		}
+		_ = StreamLiveGzip(outW, rawFile)
+		return
+	}
+
+	if r.Header.Get("Range") != "" {
 		httpx.SetNote(w, "range")
 	} else {
 		httpx.SetNote(w, "raw")

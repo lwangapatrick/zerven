@@ -265,7 +265,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		if envSource == nil {
 			envSource = os.Environ()
 		}
-		pubEnv := static.CollectPublicEnv(cfg.EnvPrefix, envSource)
+		pubEnv := static.CollectPublicEnvWithLog(cfg.EnvPrefix, envSource, !cfg.Quiet)
 		var rawIndexHTML []byte
 		var hasIndexHTML bool
 		if hasStaticRoot {
@@ -398,21 +398,24 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		}
 
 		if ingress.MatchesAnyRoutePrefix(cp, sp.ImmutablePrefixes) {
-			if f, rel, fi, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, cp); ok {
-				defer func() { _ = f.Close() }()
-				static.ServeStaticFile(w, r, staticRoot, f, rel, fi, "public, max-age=31536000, immutable", serveOpts)
+			if rel, fi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, cp); ok {
+				static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, "public, max-age=31536000, immutable", serveOpts)
 				return
 			}
 			httpx.WriteNotFound(w, r, cfg.EnableCORS)
 			return
 		}
 
-		if f, rel, fi, ok := static.OpenWithinRoot(staticRoot, rootReal, cp); ok {
-			defer func() { _ = f.Close() }()
+		if rel, fi, ok := static.StatWithinRoot(staticRoot, rootReal, cp); ok {
 			if fi.Mode().IsRegular() {
 				lower := strings.ToLower(cleanPath)
 				if cfg.Watch && (strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")) {
-					serveWatchHTML(w, r, f)
+					if f, openedFi, ok := static.OpenSameInodeInRoot(staticRoot, rel, fi); ok && openedFi.Mode().IsRegular() {
+						defer func() { _ = f.Close() }()
+						serveWatchHTML(w, r, f)
+						return
+					}
+					httpx.WriteNotFound(w, r, cfg.EnableCORS)
 					return
 				}
 				cc := "public, max-age=3600"
@@ -422,7 +425,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				if cleanPath == "/version.json" {
 					cc = "no-store"
 				}
-				static.ServeStaticFile(w, r, staticRoot, f, rel, fi, cc, serveOpts)
+				static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, cc, serveOpts)
 				return
 			}
 			if fi.IsDir() {
@@ -438,18 +441,22 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 					return
 				}
 				indexCP := ingress.CleanPath(path.Join(cleanPath, "index.html"))
-				if idxFile, idxRel, idxFi, hasIdx := static.OpenRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
-					defer func() { _ = idxFile.Close() }()
-					if cfg.Watch {
+				if cfg.Watch {
+					if idxFile, _, _, hasIdx := static.OpenRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
+						defer func() { _ = idxFile.Close() }()
 						serveWatchHTML(w, r, idxFile)
 						return
 					}
-					static.ServeStaticFile(w, r, staticRoot, idxFile, idxRel, idxFi, "no-cache", serveOpts)
+				} else if idxRel, idxFi, hasIdx := static.StatRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
+					static.ServeStaticFile(w, r, staticRoot, nil, idxRel, idxFi, "no-cache", serveOpts)
 					return
 				}
 				if cfg.DirListing {
-					static.RenderDirectoryListing(w, r, f, cp, cfg.EnableCORS, cfg.AllowDotfiles)
-					return
+					if dirFile, openedFi, ok := static.OpenSameInodeInRoot(staticRoot, rel, fi); ok && openedFi.IsDir() {
+						defer func() { _ = dirFile.Close() }()
+						static.RenderDirectoryListing(w, r, dirFile, cp, cfg.EnableCORS, cfg.AllowDotfiles)
+						return
+					}
 				}
 			}
 		}
@@ -468,10 +475,9 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
 				return
 			}
-			if idxFile, idxRel, idxFi, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
-				defer func() { _ = idxFile.Close() }()
+			if idxRel, idxFi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
 				httpx.SetNote(w, "spa-fallback")
-				static.ServeStaticFile(w, r, staticRoot, idxFile, idxRel, idxFi, "no-cache", serveOpts)
+				static.ServeStaticFile(w, r, staticRoot, nil, idxRel, idxFi, "no-cache", serveOpts)
 				return
 			}
 		}

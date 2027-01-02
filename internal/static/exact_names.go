@@ -83,24 +83,7 @@ func RootNeedsExactNamesInRoot(staticRoot *os.Root, rootKey string) bool {
 	return insensitive
 }
 
-func listDirNamesInRoot(staticRoot *os.Root, rootKey, dirRel string) (map[string]struct{}, bool) {
-	if staticRoot == nil {
-		return nil, false
-	}
-	cacheKey := rootKey + "\x00" + dirRel
-	fi, err := staticRoot.Stat(dirRel)
-	if err != nil || !fi.IsDir() {
-		return nil, false
-	}
-	modNano := fi.ModTime().UnixNano()
-
-	dirNameMu.Lock()
-	cached, hit := dirNameCache[cacheKey]
-	dirNameMu.Unlock()
-	if hit && cached.modNano == modNano {
-		return cached.names, true
-	}
-
+func readDirNameSetInRoot(staticRoot *os.Root, cacheKey, dirRel string, dirMod time.Time) (map[string]struct{}, bool) {
 	f, err := staticRoot.Open(dirRel)
 	if err != nil {
 		return nil, false
@@ -115,7 +98,11 @@ func listDirNamesInRoot(staticRoot *os.Root, rootKey, dirRel string) (map[string
 		names[n] = struct{}{}
 	}
 
-	if time.Since(fi.ModTime()) > dirNameCacheSettle {
+	modNano := dirMod.UnixNano()
+	// Filesystems with sub-second timestamps (APFS, ext4, XFS, tmpfs, NTFS) advance
+	// modNano on directory mutations and can cache immediately; coarse second-granularity
+	// filesystems (FAT/HFS+, modNano%1e9 == 0) wait for dirNameCacheSettle.
+	if modNano%1_000_000_000 != 0 || time.Since(dirMod) > dirNameCacheSettle {
 		dirNameMu.Lock()
 		if len(dirNameCache) >= maxDirNameCacheEntries {
 			clear(dirNameCache)
@@ -126,21 +113,55 @@ func listDirNamesInRoot(staticRoot *os.Root, rootKey, dirRel string) (map[string
 	return names, true
 }
 
+// DirHasExactNameInRoot checks whether comp appears with exact byte-for-byte spelling
+// in dirRel inside staticRoot, reusing the caller's already-fetched directory ModTime.
+func DirHasExactNameInRoot(staticRoot *os.Root, rootKey, dirRel string, dirMod time.Time, comp string) bool {
+	if staticRoot == nil {
+		return false
+	}
+	cacheKey := rootKey + "\x00" + dirRel
+	modNano := dirMod.UnixNano()
+
+	dirNameMu.Lock()
+	cached, hit := dirNameCache[cacheKey]
+	dirNameMu.Unlock()
+	if hit && cached.modNano == modNano {
+		if _, exact := cached.names[comp]; exact {
+			return true
+		}
+		// If the directory was modified very recently, refresh once before returning
+		// false in case two mutations landed on the exact same clock tick.
+		if time.Since(dirMod) > dirNameCacheSettle {
+			return false
+		}
+	}
+
+	names, ok := readDirNameSetInRoot(staticRoot, cacheKey, dirRel, dirMod)
+	if !ok {
+		return false
+	}
+	_, exact := names[comp]
+	return exact
+}
+
 // HasExactOnDiskNamesInRoot reports whether every component of rel appears under its exact spelling in staticRoot.
 func HasExactOnDiskNamesInRoot(staticRoot *os.Root, rootKey, rel string) bool {
 	if rel == "" || rel == "." {
 		return true
+	}
+	if staticRoot == nil {
+		return false
 	}
 	dirRel := "."
 	for _, comp := range strings.Split(rel, "/") {
 		if comp == "" || comp == "." {
 			continue
 		}
-		names, ok := listDirNamesInRoot(staticRoot, rootKey, dirRel)
-		if !ok {
+		fi, err := staticRoot.Stat(dirRel)
+		if err != nil || !fi.IsDir() {
 			return false
 		}
-		if _, exact := names[comp]; !exact {
+		if !DirHasExactNameInRoot(staticRoot, rootKey, dirRel, fi.ModTime(), comp) {
 			return false
 		}
 		if dirRel == "." {
