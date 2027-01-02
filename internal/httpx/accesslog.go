@@ -14,12 +14,13 @@ import (
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status   int
-	bytes    int64
-	note     string
-	clientIP string
-	host     string
-	user     string
+	status    int
+	bytes     int64
+	note      string
+	clientIP  string
+	host      string
+	user      string
+	requestID string
 }
 
 // AccessLogEntry is the single-line JSON access log record emitted when -log-format json is active.
@@ -33,6 +34,7 @@ type AccessLogEntry struct {
 	ClientIP   string    `json:"client_ip"`
 	Host       string    `json:"host"`
 	User       string    `json:"user,omitempty"`
+	RequestID  string    `json:"request_id,omitempty"`
 	Note       string    `json:"note"`
 }
 
@@ -103,6 +105,24 @@ func SetAccessIdentity(w http.ResponseWriter, clientIP, host, user string) {
 			if user != "" {
 				sr.user = user
 			}
+			return
+		}
+		u, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		cur = u.Unwrap()
+	}
+}
+
+// SetAccessRequestID attaches the active request correlation ID to the access log entry.
+func SetAccessRequestID(w http.ResponseWriter, reqID string) {
+	if reqID == "" {
+		return
+	}
+	for cur := w; cur != nil; {
+		if sr, ok := cur.(*statusRecorder); ok {
+			sr.requestID = reqID
 			return
 		}
 		u, ok := cur.(interface{ Unwrap() http.ResponseWriter })
@@ -195,6 +215,9 @@ func WrapAccessLoggerWithMetrics(inner http.Handler, quiet bool, logFormat strin
 			rec.status = http.StatusOK
 		}
 		metrics.RecordResponse(rec.status, rec.bytes)
+		if rec.requestID == "" {
+			rec.requestID = rec.Header().Get("X-Request-Id")
+		}
 		if jsonLog != nil {
 			line, err := json.Marshal(AccessLogEntry{
 				Timestamp:  start.UTC(),
@@ -206,6 +229,7 @@ func WrapAccessLoggerWithMetrics(inner http.Handler, quiet bool, logFormat strin
 				ClientIP:   rec.clientIP,
 				Host:       rec.host,
 				User:       rec.user,
+				RequestID:  rec.requestID,
 				Note:       rec.note,
 			})
 			if err != nil {
@@ -233,9 +257,13 @@ func WrapAccessLoggerWithMetrics(inner http.Handler, quiet bool, logFormat strin
 		if rec.user != "" {
 			userSuffix = " user=" + SanitizeTextLogField(rec.user)
 		}
+		reqIDSuffix := ""
+		if rec.requestID != "" {
+			reqIDSuffix = " req_id=" + SanitizeTextLogField(rec.requestID)
+		}
 		// Omit raw query strings in both text and JSON access logs so query tokens/codes never leak to stderr.
-		log.Printf("%s %d %s (%d B)%s %s client=%s host=%s%s",
+		log.Printf("%s %d %s (%d B)%s %s client=%s host=%s%s%s",
 			safeMethod, rec.status, safePath, rec.bytes, note, time.Since(start).Round(time.Microsecond),
-			safeIP, safeHost, userSuffix)
+			safeIP, safeHost, userSuffix, reqIDSuffix)
 	})
 }

@@ -417,6 +417,8 @@ func Run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	sdNotifier := ConsumeSystemdNotifier()
+
 	if hupCh := notifyReloadSignal(); hupCh != nil {
 		go func() {
 			for {
@@ -424,17 +426,21 @@ func Run(args []string) int {
 				case <-ctx.Done():
 					return
 				case <-hupCh:
+					sdNotifier.NotifyReloading("Reloading zerven configuration")
 					nextCfg, loadErr := buildConfigFromFlagsAndFile()
 					if loadErr != nil {
 						log.Printf("reload rejected (keeping active config): %v", loadErr)
+						sdNotifier.NotifyReady("Serving (previous reload rejected)")
 						continue
 					}
 					if reloadErr := rr.Reload(nextCfg); reloadErr != nil {
 						log.Printf("reload rejected (keeping active config): %v", reloadErr)
+						sdNotifier.NotifyReady("Serving (previous reload rejected)")
 						continue
 					}
 					log.Printf("reloaded configuration (sites=%d pools=%d rewrites=%d)",
 						len(nextCfg.Sites), len(nextCfg.ProxyRules), len(nextCfg.RewriteSpecs))
+					sdNotifier.NotifyReady(fmt.Sprintf("Serving (sites=%d pools=%d)", len(nextCfg.Sites), len(nextCfg.ProxyRules)))
 				}
 			}
 		}()
@@ -492,6 +498,9 @@ func Run(args []string) int {
 	}
 	inheritedPool.CloseUnused()
 
+	sdNotifier.NotifyReady(fmt.Sprintf("Serving %s://%s (sites=%d pools=%d)", scheme, displayAddr, len(cfg.Sites), len(cfg.ProxyRules)))
+	sdNotifier.StartWatchdog(ctx)
+
 	errCh := make(chan error, 2)
 	if redirectSrv != nil {
 		go func() {
@@ -545,6 +554,7 @@ func Run(args []string) int {
 	}
 
 	stop()
+	sdNotifier.NotifyStopping("Draining active HTTP connections")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if redirectSrv != nil {

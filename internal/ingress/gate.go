@@ -18,6 +18,7 @@ type IngressRequest struct {
 	Path              CanonicalPath
 	FoldedPath        string
 	Client            ClientIdentity
+	RequestID         string
 	ConsumedBasicAuth bool
 	releaseConn       func()
 }
@@ -38,6 +39,7 @@ type IngressGate struct {
 	TrustedNets   []*net.IPNet
 	Limiter       *RateLimiter
 	ConnLimiter   *ConcurrencyLimiter
+	IPACL         *IPAccessControl
 	AuthGuard     *BasicAuthGuard
 	Rewrites      []RewriteRule
 }
@@ -75,6 +77,7 @@ func splitInternalRewriteTarget(target string) (pathPart, queryPart string, hasQ
 // IngressGate has already written the final HTTP response.
 func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *IngressRequest, handled bool) {
 	pol := g.policy()
+	reqID := httpx.EnsureRequestID(w, r)
 
 	cp, err := ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
 	if err != nil {
@@ -93,6 +96,14 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 	foldedCP := FoldPathForScopeMatch(cp.Clean())
 	clientID := ResolveClientIdentity(r, g.TrustProxy, g.TrustedNets)
 	httpx.SetAccessIdentity(w, clientID.ClientIP, clientID.ForwardedHost, "")
+
+	if g.IPACL != nil && !g.IPACL.Allows(cp, clientID.ClientIP) {
+		pol.Apply(w.Header(), r, foldedCP, false)
+		w.Header().Set("Cache-Control", "no-store")
+		httpx.SetNote(w, "403-ip-acl")
+		http.Error(w, "403 forbidden", http.StatusForbidden)
+		return nil, true
+	}
 
 	if g.Limiter != nil {
 		allowed, remaining, retryAfter := g.Limiter.AllowIP(clientID.ClientIP)
@@ -213,6 +224,14 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 				}
 			}
 
+			if g.IPACL != nil && !g.IPACL.Allows(nextCP, clientID.ClientIP) {
+				pol.Apply(w.Header(), r, nextFolded, false)
+				w.Header().Set("Cache-Control", "no-store")
+				httpx.SetNote(w, "403-ip-acl")
+				http.Error(w, "403 forbidden", http.StatusForbidden)
+				return nil, true
+			}
+
 			if g.AuthGuard != nil {
 				dec := g.AuthGuard.AuthorizeIngress(r, nextCP, clientID.ClientIP)
 				if !dec.Authorized {
@@ -245,6 +264,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 		Path:              cp,
 		FoldedPath:        foldedCP,
 		Client:            clientID,
+		RequestID:         reqID,
 		ConsumedBasicAuth: consumedAuth,
 		releaseConn:       releaseConn,
 	}, false
