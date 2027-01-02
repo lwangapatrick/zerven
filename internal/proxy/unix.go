@@ -4,19 +4,64 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 )
 
+const MaxUpstreamWeight = 1000
+
 // ParsedUpstreamTarget describes a validated TCP (`http://` / `https://`) or Unix domain
-// socket (`unix:/path/to.sock[:/base]` or `http://unix:/path/to.sock[:/base]`) backend.
+// socket (`unix:/path/to.sock[:/base]` or `http://unix:/path/to.sock[:/base]`) backend,
+// along with optional `;weight=<1..1000>` and `;backup` load-balancing modifiers.
 type ParsedUpstreamTarget struct {
 	TargetURL  *url.URL
 	Label      string
 	IsUnix     bool
 	SocketPath string
 	DialKey    string
+	Weight     int
+	Backup     bool
 	HasUser    bool
 	HasQuery   bool
+}
+
+func splitUpstreamTargetModifiers(raw string) (base string, weight int, backup bool, err error) {
+	s := strings.TrimSpace(raw)
+	weight = 1
+	semi := strings.IndexByte(s, ';')
+	if semi < 0 {
+		return s, weight, false, nil
+	}
+	base = strings.TrimSpace(s[:semi])
+	if base == "" {
+		return "", 0, false, fmt.Errorf("empty upstream address before ';' in %q", raw)
+	}
+	seenWeight := false
+	for _, tok := range strings.Split(s[semi+1:], ";") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return "", 0, false, fmt.Errorf("empty ';' parameter in upstream %q (expected ';weight=<1..%d>' or ';backup')", raw, MaxUpstreamWeight)
+		}
+		lower := strings.ToLower(tok)
+		switch {
+		case lower == "backup":
+			backup = true
+		case strings.HasPrefix(lower, "weight="):
+			if seenWeight {
+				return "", 0, false, fmt.Errorf("duplicate ';weight=' parameter in upstream %q", raw)
+			}
+			seenWeight = true
+			wStr := strings.TrimSpace(tok[len("weight="):])
+			w, wErr := strconv.Atoi(wStr)
+			if wErr != nil || w < 1 || w > MaxUpstreamWeight {
+				return "", 0, false, fmt.Errorf("invalid upstream weight %q in %q (expected integer 1..%d)", wStr, raw, MaxUpstreamWeight)
+			}
+			weight = w
+		default:
+			return "", 0, false, fmt.Errorf("unsupported upstream modifier %q in %q (supported: ';weight=<1..%d>', ';backup')", tok, raw, MaxUpstreamWeight)
+		}
+	}
+	return base, weight, backup, nil
 }
 
 func parseUnixUpstreamSpec(raw string, index int) (ParsedUpstreamTarget, bool, error) {
@@ -92,19 +137,28 @@ func parseUnixUpstreamSpec(raw string, index int) (ParsedUpstreamTarget, bool, e
 		IsUnix:     true,
 		SocketPath: cleanSock,
 		DialKey:    synthHost + ":80",
+		Weight:     1,
 		HasQuery:   hasQuery,
 	}, true, nil
 }
 
 // ParseUpstreamTarget parses and validates a single upstream target specification
-// (`http://host:port[/base]`, `https://host:port[/base]`, `unix:/abs/path.sock[:/base]`,
+// (`http://host:port[/base][;weight=N][;backup]`, `https://...`, `unix:/abs/path.sock[:/base][;weight=N][;backup]`,
 // or NGINX `http://unix:/abs/path.sock[:/base]`).
 func ParseUpstreamTarget(raw string, index int) (ParsedUpstreamTarget, error) {
-	if ut, matched, err := parseUnixUpstreamSpec(raw, index); matched {
-		return ut, err
+	baseSpec, weight, backup, modErr := splitUpstreamTargetModifiers(raw)
+	if modErr != nil {
+		return ParsedUpstreamTarget{}, modErr
 	}
-	s := strings.TrimSpace(raw)
-	u, err := url.Parse(s)
+	if ut, matched, err := parseUnixUpstreamSpec(baseSpec, index); matched {
+		if err != nil {
+			return ParsedUpstreamTarget{}, err
+		}
+		ut.Weight = weight
+		ut.Backup = backup
+		return ut, nil
+	}
+	u, err := url.Parse(baseSpec)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return ParsedUpstreamTarget{}, fmt.Errorf("expected http://, https://, or unix:/abs/path.sock")
 	}
@@ -112,6 +166,8 @@ func ParseUpstreamTarget(raw string, index int) (ParsedUpstreamTarget, error) {
 		TargetURL: u,
 		Label:     FormatRedactedUpstreamLabel(u),
 		IsUnix:    false,
+		Weight:    weight,
+		Backup:    backup,
 		HasUser:   u.User != nil,
 		HasQuery:  u.RawQuery != "" || u.Fragment != "",
 	}, nil

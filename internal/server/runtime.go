@@ -308,6 +308,7 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan, mctx *runtimeMetricsCont
 	}
 	idResolver := makeIdentityResolver(cfg.TrustProxy, plan.TrustedNets)
 	unmatchedHandler := httpx.WrapAccessLoggerWithMetrics(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = httpx.EnsureRequestID(w, r)
 		cp, err := ingress.ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
 		if err != nil {
 			topPolicy.Apply(w.Header(), r, "/", false)
@@ -620,6 +621,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 		TrustedNets:   sp.TrustedNets,
 		Limiter:       limiter,
 		ConnLimiter:   connLimiter,
+		IPACL:         sp.IPACL,
 		AuthGuard:     sp.AuthGuard,
 		Rewrites:      sp.Rewrites,
 	}

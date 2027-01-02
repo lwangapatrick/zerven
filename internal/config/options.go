@@ -35,6 +35,7 @@ type BoundServerFlags struct {
 	ProxyFlags   MultiFlag
 	RewriteFlags MultiFlag
 	BasicAuth    MultiFlag
+	IPACLFlags   MultiFlag
 	HeaderFlags  MultiFlag
 	TrustedProxy MultiFlag
 }
@@ -389,6 +390,27 @@ var ServerOptions = []OptionSpec{
 		},
 		Inherit: func(parent Config, site *Config) {
 			site.BasicAuthSpecs = append([]string(nil), parent.BasicAuthSpecs...)
+		},
+	},
+	{
+		Key:           "ip-acl",
+		Usage:         "Ordered IP/CIDR access rule (repeatable): '[/prefix/=]allow <ip|cidr|all>' or '[/prefix/=]deny <ip|cidr|all>'",
+		InheritToSite: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.Var(&b.IPACLFlags, "ip-acl", "Ordered IP/CIDR access rule (repeatable): '[/prefix/=]allow <ip|cidr|all>' or '[/prefix/=]deny <ip|cidr|all>'")
+		},
+		ApplyFlag: func(b *BoundServerFlags, dst *Config, _ map[string]bool) {
+			dst.IPACLSpecs = b.IPACLFlags
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v []string) {
+				if !explicit {
+					dst.IPACLSpecs = v
+				}
+			})
+		},
+		Inherit: func(parent Config, site *Config) {
+			site.IPACLSpecs = append([]string(nil), parent.IPACLSpecs...)
 		},
 	},
 	{

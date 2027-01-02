@@ -166,6 +166,31 @@ func (cr *CertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate
 	return c, nil
 }
 
+// CertExpiryInfo summarizes the validity window of a loaded X.509 leaf certificate.
+type CertExpiryInfo struct {
+	Site      string
+	CertPath  string
+	NotBefore time.Time
+	NotAfter  time.Time
+}
+
+// ExpiryInfo refreshes cr if its check interval has elapsed and returns its leaf validity window.
+func (cr *CertReloader) ExpiryInfo(site string) (CertExpiryInfo, bool) {
+	if cr == nil {
+		return CertExpiryInfo{}, false
+	}
+	cert, err := cr.GetCertificate(nil)
+	if err != nil || cert == nil || cert.Leaf == nil {
+		return CertExpiryInfo{}, false
+	}
+	return CertExpiryInfo{
+		Site:      site,
+		CertPath:  cr.certPath,
+		NotBefore: cert.Leaf.NotBefore,
+		NotAfter:  cert.Leaf.NotAfter,
+	}, true
+}
+
 // SiteCertSpec describes a virtual host's TLS certificate/key pair for BuildMultiCertSelector.
 type SiteCertSpec struct {
 	HostKey string
@@ -288,4 +313,46 @@ func (s *MultiCertSelector) AllowsHost(rawHost string) bool {
 		return false
 	}
 	return certCoversHost(cert, host)
+}
+
+// CertificateExpiries returns deterministic sorted X.509 leaf expiry metadata across all configured certificates.
+func (s *MultiCertSelector) CertificateExpiries() []CertExpiryInfo {
+	if s == nil {
+		return nil
+	}
+	var out []CertExpiryInfo
+	seenReloader := make(map[*CertReloader]bool)
+
+	exactKeys := make([]string, 0, len(s.exact))
+	for k := range s.exact {
+		exactKeys = append(exactKeys, k)
+	}
+	sort.Strings(exactKeys)
+	for _, k := range exactKeys {
+		cr := s.exact[k]
+		seenReloader[cr] = true
+		if info, ok := cr.ExpiryInfo(k); ok {
+			out = append(out, info)
+		}
+	}
+
+	wildKeys := make([]string, 0, len(s.wildcards))
+	for k := range s.wildcards {
+		wildKeys = append(wildKeys, k)
+	}
+	sort.Strings(wildKeys)
+	for _, k := range wildKeys {
+		cr := s.wildcards[k]
+		seenReloader[cr] = true
+		if info, ok := cr.ExpiryInfo("*" + k); ok {
+			out = append(out, info)
+		}
+	}
+
+	if s.defaultCert != nil && !seenReloader[s.defaultCert] {
+		if info, ok := s.defaultCert.ExpiryInfo("default"); ok {
+			out = append(out, info)
+		}
+	}
+	return out
 }

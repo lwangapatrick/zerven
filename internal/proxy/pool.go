@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +47,9 @@ type upstreamNode struct {
 	target        *url.URL
 	label         string
 	isUnix        bool
+	weight        int64
+	backup        bool
+	currentWeight int64 // guarded by UpstreamPool.swrrMu
 	healthOK      atomic.Bool
 	deadUntilNano atomic.Int64
 	consecFails   atomic.Int32
@@ -83,6 +87,11 @@ type UpstreamPool struct {
 	MaxBodyBytesUnlimited bool
 	transport             *http.Transport
 	nodes                 []*upstreamNode
+	primaryHashRing       []*upstreamNode
+	backupHashRing        []*upstreamNode
+	hasCustomWeights      bool
+	hasBackupNodes        bool
+	swrrMu                sync.Mutex
 	rrCounter             atomic.Uint64
 	stopCh                chan struct{}
 }
@@ -357,6 +366,7 @@ func InspectProxySpecsWithPrefixes(scope string, specs []string, strategy string
 		}
 		targets := strings.Split(spec[eq+1:], ",")
 		count := 0
+		primaryCount := 0
 		for _, rawTarget := range targets {
 			rawTarget = strings.TrimSpace(rawTarget)
 			if rawTarget == "" {
@@ -365,6 +375,9 @@ func InspectProxySpecsWithPrefixes(scope string, specs []string, strategy string
 			ut, err := ParseUpstreamTarget(rawTarget, count)
 			if err != nil {
 				return nil, nil, fmt.Errorf("%sinvalid proxy upstream %q for prefix %q (%v)", scope, rawTarget, rp.Clean(), err)
+			}
+			if !ut.Backup {
+				primaryCount++
 			}
 			if ut.HasUser {
 				warnings = append(warnings, fmt.Sprintf("%sproxy %q upstream %s embeds URL userinfo credentials; prefer upstream service tokens or mTLS", scope, rp.Clean(), ut.Label))
@@ -376,6 +389,9 @@ func InspectProxySpecsWithPrefixes(scope string, specs []string, strategy string
 		}
 		if count == 0 {
 			return nil, nil, fmt.Errorf("%sproxy rule for %q has no upstream URLs", scope, rp.Clean())
+		}
+		if primaryCount == 0 {
+			return nil, nil, fmt.Errorf("%sproxy rule for %q marks all upstream backends as ';backup' (at least one primary backend is required)", scope, rp.Clean())
 		}
 		prefixes = append(prefixes, rp)
 	}
@@ -419,6 +435,7 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 
 	var parsedTargets []ParsedUpstreamTarget
 	unixDialMap := make(map[string]string)
+	primaryCount := 0
 	for _, raw := range rawTargets {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -431,10 +448,21 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		if ut.IsUnix {
 			unixDialMap[ut.DialKey] = ut.SocketPath
 		}
+		if ut.Weight > 1 {
+			pool.hasCustomWeights = true
+		}
+		if ut.Backup {
+			pool.hasBackupNodes = true
+		} else {
+			primaryCount++
+		}
 		parsedTargets = append(parsedTargets, ut)
 	}
 	if len(parsedTargets) == 0 {
 		return nil, fmt.Errorf("proxy rule for %q has no upstream URLs", prefix)
+	}
+	if primaryCount == 0 {
+		return nil, fmt.Errorf("proxy rule for %q marks all upstream backends as ';backup' (at least one primary backend is required)", prefix)
 	}
 
 	tr := newPooledUpstreamTransport(pool.effectiveResponseHeaderTimeout(), unixDialMap)
@@ -447,6 +475,8 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			target: targetURL,
 			label:  ut.Label,
 			isUnix: isUnixTarget,
+			weight: int64(ut.Weight),
+			backup: ut.Backup,
 		}
 		node.healthOK.Store(true)
 
@@ -459,14 +489,17 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 				ing, _ := inReq.Context().Value(ingressContextKey{}).(*ingress.IngressRequest)
 				var clientID ingress.ClientIdentity
 				var reqCP ingress.CanonicalPath
+				var reqID string
 				consumedAuth := false
 				if ing != nil {
 					clientID = ing.Client
 					reqCP = ing.Path
+					reqID = ing.RequestID
 					consumedAuth = ing.ConsumedBasicAuth
 				} else {
 					clientID = ingress.ResolveClientIdentity(inReq, pool.TrustProxy, pool.TrustedNets)
 					reqCP, _ = ingress.ParseCanonicalPath(inReq.URL.Path, inReq.URL.RawPath)
+					reqID = httpx.ResolveOrMintRequestID(inReq.Header.Get("X-Request-Id"))
 				}
 
 				pr.SetURL(targetURL)
@@ -522,6 +555,9 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 				}
 				if clientID.ForwardedProto != "" {
 					outReq.Header.Set("X-Forwarded-Proto", clientID.ForwardedProto)
+				}
+				if reqID != "" {
+					outReq.Header.Set("X-Request-Id", reqID)
 				}
 			},
 		}
@@ -642,6 +678,9 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		return nil, fmt.Errorf("proxy rule for %q has no upstream URLs", prefix)
 	}
 
+	pool.primaryHashRing = buildWeightedHashRing(pool.nodes, false)
+	pool.backupHashRing = buildWeightedHashRing(pool.nodes, true)
+
 	if len(pool.nodes) > 1 && pool.HealthPath != "" && pool.HealthInterval > 0 {
 		go pool.healthLoop()
 	}
@@ -702,34 +741,94 @@ func (p *UpstreamPool) healthLoop() {
 	}
 }
 
-func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool, clientIP string) (*upstreamNode, int) {
-	total := len(p.nodes)
-	if total == 0 {
-		return nil, 0
+func gcdInt64(a, b int64) int64 {
+	for b != 0 {
+		a, b = b, a%b
 	}
-	nowNano := time.Now().UnixNano()
+	if a < 1 {
+		return 1
+	}
+	return a
+}
+
+func buildWeightedHashRing(nodes []*upstreamNode, backupTier bool) []*upstreamNode {
+	var tier []*upstreamNode
+	var g int64
+	for _, n := range nodes {
+		if n.backup != backupTier {
+			continue
+		}
+		tier = append(tier, n)
+		if g == 0 {
+			g = n.weight
+		} else {
+			g = gcdInt64(g, n.weight)
+		}
+	}
+	if len(tier) == 0 {
+		return nil
+	}
+	if g < 1 {
+		g = 1
+	}
+	const maxRingSlots = 4096
+	var totalSlots int64
+	for _, n := range tier {
+		totalSlots += n.weight / g
+	}
+	scale := int64(1)
+	if totalSlots > maxRingSlots {
+		scale = (totalSlots + maxRingSlots - 1) / maxRingSlots
+	}
+	ring := make([]*upstreamNode, 0, int(totalSlots/scale)+len(tier))
+	for _, n := range tier {
+		slots := (n.weight / g) / scale
+		if slots < 1 {
+			slots = 1
+		}
+		for s := int64(0); s < slots; s++ {
+			ring = append(ring, n)
+		}
+	}
+	return ring
+}
+
+func (p *UpstreamPool) pickNodeInTier(excluded map[*upstreamNode]bool, clientIP string, nowNano int64, backupTier bool) (*upstreamNode, int) {
+	total := len(p.nodes)
 	if p.Strategy == "ip-hash" {
+		ring := p.primaryHashRing
+		if backupTier {
+			ring = p.backupHashRing
+		}
+		if len(ring) == 0 {
+			return nil, 0
+		}
 		key := ingress.NormalizeClientBucketKey(clientIP)
-		base := int(ingress.FNV1a64String(key) % uint64(total))
-		for i := 0; i < total; i++ {
-			cand := p.nodes[(base+i)%total]
+		base := int(ingress.FNV1a64String(key) % uint64(len(ring)))
+		for i := 0; i < len(ring); i++ {
+			cand := ring[(base+i)%len(ring)]
 			if !excluded[cand] && cand.isHealthy(nowNano) {
-				return cand, base
+				return cand, 0
 			}
 		}
-		return nil, base
+		return nil, 0
 	}
-	start := int(p.rrCounter.Add(1)-1) % total
+
 	if p.Strategy == "least-conn" {
+		start := int(p.rrCounter.Add(1)-1) % total
 		var best *upstreamNode
 		var bestLoad int64
 		for i := 0; i < total; i++ {
 			n := p.nodes[(start+i)%total]
-			if excluded[n] || !n.isHealthy(nowNano) {
+			if n.backup != backupTier || excluded[n] || !n.isHealthy(nowNano) {
 				continue
 			}
 			load := n.inflight.Load()
-			if best == nil || load < bestLoad {
+			// Compare weight-normalized load (load / weight) using exact integer cross-multiplication,
+			// breaking ties in favor of higher-capacity weights (while preserving start-index rotation among equal weights).
+			if best == nil ||
+				load*best.weight < bestLoad*n.weight ||
+				(load*best.weight == bestLoad*n.weight && n.weight > best.weight) {
 				best = n
 				bestLoad = load
 			}
@@ -737,13 +836,54 @@ func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool, clientIP string
 		return best, start
 	}
 
-	for i := 0; i < total; i++ {
-		cand := p.nodes[(start+i)%total]
-		if !excluded[cand] && cand.isHealthy(nowNano) {
-			return cand, start
+	// Fast lock-free round-robin when all weights are 1 and no backup nodes exist.
+	if !p.hasCustomWeights && !p.hasBackupNodes {
+		start := int(p.rrCounter.Add(1)-1) % total
+		for i := 0; i < total; i++ {
+			cand := p.nodes[(start+i)%total]
+			if !excluded[cand] && cand.isHealthy(nowNano) {
+				return cand, start
+			}
+		}
+		return nil, start
+	}
+
+	// NGINX Smooth Weighted Round-Robin (SWRR) across eligible healthy nodes in this tier.
+	p.swrrMu.Lock()
+	var best *upstreamNode
+	var totalWeight int64
+	for _, n := range p.nodes {
+		if n.backup != backupTier || excluded[n] || !n.isHealthy(nowNano) {
+			continue
+		}
+		n.currentWeight += n.weight
+		totalWeight += n.weight
+		if best == nil || n.currentWeight > best.currentWeight {
+			best = n
 		}
 	}
-	return nil, start
+	if best != nil {
+		best.currentWeight -= totalWeight
+	}
+	p.swrrMu.Unlock()
+	return best, 0
+}
+
+func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool, clientIP string) (*upstreamNode, int) {
+	total := len(p.nodes)
+	if total == 0 {
+		return nil, 0
+	}
+	nowNano := time.Now().UnixNano()
+	if n, idx := p.pickNodeInTier(excluded, clientIP, nowNano, false); n != nil {
+		return n, idx
+	}
+	if p.hasBackupNodes {
+		if n, idx := p.pickNodeInTier(excluded, clientIP, nowNano, true); n != nil {
+			return n, idx
+		}
+	}
+	return nil, int(p.rrCounter.Load()) % total
 }
 
 func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -823,10 +963,16 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		node, startIdx := p.pickNode(excluded, ing.Client.ClientIP)
 		if node == nil {
 			total := len(p.nodes)
-			for i := 0; i < total; i++ {
-				cand := p.nodes[(startIdx+i)%total]
-				if !excluded[cand] {
-					node = cand
+			// Prefer non-excluded primary nodes before falling back to backup nodes when all nodes are marked dead.
+			for _, wantBackup := range []bool{false, true} {
+				for i := 0; i < total; i++ {
+					cand := p.nodes[(startIdx+i)%total]
+					if cand.backup == wantBackup && !excluded[cand] {
+						node = cand
+						break
+					}
+				}
+				if node != nil || !p.hasBackupNodes {
 					break
 				}
 			}

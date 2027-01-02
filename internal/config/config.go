@@ -61,6 +61,7 @@ type Config struct {
 	HTTPRedirectAddr       string            // Optional companion HTTP->HTTPS 308 redirect listener address (e.g. ":80")
 	ACMEWebroot            string            // Optional directory serving strictly /.well-known/acme-challenge/<token> on redirect listener
 	BasicAuthSpecs         []string          // Optional constant-time HTTP Basic Auth rules (`[/prefix/=]user:<hash>`)
+	IPACLSpecs             []string          // Optional ordered IP/CIDR allow/deny rules (`[/prefix/=]allow|deny <ip|cidr|all>`)
 	Sites                  map[string]Config // Optional Host-based virtual hosts (`"sites"` in zerven.json)
 }
 

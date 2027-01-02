@@ -236,7 +236,9 @@ Documentation=https://github.com/lwangapatrick/zerven
 %s
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=30s
 DynamicUser=yes
 UMask=0077
 WorkingDirectory=%s

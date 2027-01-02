@@ -20,6 +20,13 @@ type UpstreamMetricPoint struct {
 	FailuresTotal uint64
 }
 
+// TLSCertMetricPoint reports X.509 leaf expiry telemetry for one configured TLS certificate.
+type TLSCertMetricPoint struct {
+	Site          string
+	NotAfterUnix  int64
+	DaysRemaining float64
+}
+
 // RuntimeMetricsSnapshot aggregates live runtime gauges and per-component counters at scrape time.
 type RuntimeMetricsSnapshot struct {
 	RequestsInFlight    int64
@@ -28,6 +35,7 @@ type RuntimeMetricsSnapshot struct {
 	StaticCacheHits     uint64
 	StaticCacheMisses   uint64
 	Upstreams           []UpstreamMetricPoint
+	TLSCertificates     []TLSCertMetricPoint
 }
 
 // MetricsCollector records zero-dependency, bounded-cardinality Prometheus server metrics
@@ -162,6 +170,22 @@ func (m *MetricsCollector) WritePrometheus(w http.ResponseWriter, r *http.Reques
 		for _, u := range snap.Upstreams {
 			_, _ = fmt.Fprintf(&sb, "zerven_upstream_failures_total{site=\"%s\",prefix=\"%s\",backend=\"%s\"} %d\n",
 				escapePromLabelValue(u.Site), escapePromLabelValue(u.Prefix), escapePromLabelValue(u.Backend), u.FailuresTotal)
+		}
+	}
+
+	if len(snap.TLSCertificates) > 0 {
+		sb.WriteString("# HELP zerven_tls_certificate_not_after_seconds Unix epoch timestamp when the configured TLS leaf certificate expires.\n")
+		sb.WriteString("# TYPE zerven_tls_certificate_not_after_seconds gauge\n")
+		for _, c := range snap.TLSCertificates {
+			_, _ = fmt.Fprintf(&sb, "zerven_tls_certificate_not_after_seconds{site=\"%s\"} %d\n",
+				escapePromLabelValue(c.Site), c.NotAfterUnix)
+		}
+
+		sb.WriteString("# HELP zerven_tls_certificate_days_remaining Days remaining before the configured TLS leaf certificate expires.\n")
+		sb.WriteString("# TYPE zerven_tls_certificate_days_remaining gauge\n")
+		for _, c := range snap.TLSCertificates {
+			_, _ = fmt.Fprintf(&sb, "zerven_tls_certificate_days_remaining{site=\"%s\"} %.2f\n",
+				escapePromLabelValue(c.Site), c.DaysRemaining)
 		}
 	}
 

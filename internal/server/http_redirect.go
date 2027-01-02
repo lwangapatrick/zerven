@@ -106,6 +106,7 @@ func (rr *ReloadableRuntime) NewHTTPRedirectHandler(httpsListenAddr string) http
 		}
 
 		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = httpx.EnsureRequestID(w, r)
 			cp, err := ingress.ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
 			if err != nil {
 				writePlainStatus(w, r, policy, "/", http.StatusBadRequest, "400-bad-path", "bad request\n")
