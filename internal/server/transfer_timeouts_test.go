@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"github.com/lwangapatrick/zerven/v2/internal/config"
+	"github.com/lwangapatrick/zerven/v2/internal/httpx"
 	"io"
 	"net"
 	"net/http"
@@ -202,5 +203,55 @@ func TestSlidingTransferDeadlinesOutlastFixedServerTimeouts(t *testing.T) {
 	_ = pingResp.Body.Close()
 	if pingResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected upstream to remain healthy (200) after stalled client upload, got %d", pingResp.StatusCode)
+	}
+}
+
+type spyReaderFromResponseWriter struct {
+	http.ResponseWriter
+	buf           bytes.Buffer
+	readFromCalls int
+	unwrappedFile bool
+}
+
+func (s *spyReaderFromResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	s.readFromCalls++
+	r := src
+	if lr, ok := r.(*io.LimitedReader); ok {
+		r = lr.R
+	}
+	if _, ok := r.(*os.File); ok {
+		s.unwrappedFile = true
+	}
+	return s.buf.ReadFrom(src)
+}
+
+func TestSlidingWriteDeadlineWriterPreservesSendfileReaderFrom(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "asset.bin")
+	want := bytes.Repeat([]byte("SENDFILE"), 20<<10) // 160 KiB (> 64 KiB short-timeout slice)
+	if err := os.WriteFile(tmp, want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	spy := &spyReaderFromResponseWriter{ResponseWriter: httptest.NewRecorder()}
+	sw := httpx.NewSlidingWriteDeadlineWriter(spy, 300*time.Millisecond)
+	if _, ok := sw.(io.ReaderFrom); !ok {
+		t.Fatal("SlidingWriteDeadlineWriter must implement io.ReaderFrom")
+	}
+
+	n, err := io.CopyN(sw, f, int64(len(want)))
+	if err != nil || n != int64(len(want)) {
+		t.Fatalf("io.CopyN = (%d, %v), want (%d, nil)", n, err, len(want))
+	}
+	if !spy.unwrappedFile || spy.readFromCalls < 3 {
+		t.Fatalf("expected sliced un-nested *os.File ReadFrom (>=3 calls), got calls=%d unwrappedFile=%v",
+			spy.readFromCalls, spy.unwrappedFile)
+	}
+	if !bytes.Equal(spy.buf.Bytes(), want) {
+		t.Fatal("payload mismatch after sliced ReadFrom")
 	}
 }

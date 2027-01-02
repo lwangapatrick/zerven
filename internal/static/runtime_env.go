@@ -166,6 +166,12 @@ func (a *InMemoryAsset) ServeHTTP(w http.ResponseWriter, r *http.Request, enable
 // CollectPublicEnv filters `environ` strictly by validated prefixes while excluding
 // sensitive suffixes and logging exposed variable names once at startup.
 func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
+	return CollectPublicEnvWithLog(prefixesRaw, environ, true)
+}
+
+// CollectPublicEnvWithLog filters `environ` by validated prefixes while optionally
+// emitting startup audit notices when emitLog is true (suppressed in `-quiet` mode).
+func CollectPublicEnvWithLog(prefixesRaw string, environ []string, emitLog bool) map[string]string {
 	var prefixes []string
 	for _, p := range strings.Split(prefixesRaw, ",") {
 		p = strings.TrimSpace(p)
@@ -188,7 +194,9 @@ func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
 		for _, pref := range prefixes {
 			if strings.HasPrefix(key, pref) {
 				if isSensitiveEnvKeyName(key) {
-					log.Printf("security notice: skipped injecting sensitive-named environment variable %q into window.__ENV__", key)
+					if emitLog {
+						log.Printf("security notice: skipped injecting sensitive-named environment variable %q into window.__ENV__", key)
+					}
 					break
 				}
 				collected[key] = val
@@ -196,7 +204,7 @@ func CollectPublicEnv(prefixesRaw string, environ []string) map[string]string {
 			}
 		}
 	}
-	if len(collected) > 0 {
+	if emitLog && len(collected) > 0 {
 		names := make([]string, 0, len(collected))
 		for k := range collected {
 			names = append(names, k)

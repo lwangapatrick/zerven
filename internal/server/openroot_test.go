@@ -3,6 +3,7 @@ package server
 import (
 	"github.com/lwangapatrick/zerven/v2/internal/config"
 	"github.com/lwangapatrick/zerven/v2/internal/ingress"
+	"github.com/lwangapatrick/zerven/v2/internal/static"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,5 +144,40 @@ func TestOpenRootSingleHandleConfinementAndSymlinkBlocking(t *testing.T) {
 				t.Fatalf("symlink probe %s returned %d (body=%q), want 404", probe, rec.Code, rec.Body.String())
 			}
 		}
+	}
+}
+
+func TestOpenSameInodeInRootRejectsInodeOrSymlinkSwap(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "public.txt"), []byte("PUBLIC_V1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "secret.txt"), []byte("SECRET_V2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sr, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sr.Close() }()
+
+	rel, origInfo, ok := static.StatRegularFileWithinRoot(sr, root, ingress.CleanPath("/public.txt"))
+	if !ok {
+		t.Fatal("StatRegularFileWithinRoot(/public.txt) failed")
+	}
+
+	// Simulate a TOCTOU swap replacing public.txt with a different inode (or intra-root symlink) before open.
+	_ = os.Remove(filepath.Join(root, "public.txt"))
+	if err := os.Symlink("secret.txt", filepath.Join(root, "public.txt")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks unavailable")
+		}
+		t.Fatal(err)
+	}
+
+	if f, _, ok := static.OpenSameInodeInRoot(sr, rel, origInfo); ok {
+		_ = f.Close()
+		t.Fatal("OpenSameInodeInRoot accepted swapped symlink target inode")
 	}
 }
