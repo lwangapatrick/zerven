@@ -143,6 +143,7 @@ async function writeAtomic(dst, rawLen, st, buf) {
 // in pure Go stdlib, and executes a single batched parallel `node:zlib` pass
 // (when `node` is on PATH) to emit `.br` (quality 11) and `.zst` (level 19) sidecars.
 func PrecompressTree(rootDir string) (PrecompressStats, error) {
+	defer BumpStaticAssetCacheEpoch()
 	var stats PrecompressStats
 	rootAbs, err := filepath.Abs(rootDir)
 	if err != nil {

@@ -66,6 +66,11 @@ type ReloadableRuntime struct {
 	activeCert           atomic.Pointer[tlsutil.MultiCertSelector]
 	ephemeralIssuer      atomic.Pointer[tlsutil.EphemeralCAIssuer]
 	activeACME           atomic.Pointer[acmeRootHolder]
+	metrics              *httpx.MetricsCollector
+	retiredRateRejects   atomic.Uint64
+	retiredConnRejects   atomic.Uint64
+	retiredCacheHits     atomic.Uint64
+	retiredCacheMisses   atomic.Uint64
 	tlsCheck             time.Duration
 	tlsListenerActive    bool
 	ephemeralHTTPSActive bool
@@ -73,9 +78,31 @@ type ReloadableRuntime struct {
 	reloadMu             sync.Mutex
 }
 
+func (rr *ReloadableRuntime) makeMetricsContext() *runtimeMetricsContext {
+	return &runtimeMetricsContext{
+		collector: rr.metrics,
+		snapshot: func() httpx.RuntimeMetricsSnapshot {
+			var snap httpx.RuntimeMetricsSnapshot
+			if rt := rr.activeRT.Load(); rt != nil {
+				snap = rt.CollectMetricsSnapshot()
+			}
+			snap.RateLimitRejections += rr.retiredRateRejects.Load()
+			snap.ConnLimitRejections += rr.retiredConnRejects.Load()
+			snap.StaticCacheHits += rr.retiredCacheHits.Load()
+			snap.StaticCacheMisses += rr.retiredCacheMisses.Load()
+			return snap
+		},
+	}
+}
+
 // NewReloadableRuntime validates cfg, constructs the active ServerRuntime and TLS selector, and returns both.
 func NewReloadableRuntime(cfg config.Config, tlsCheckInterval time.Duration) (*ReloadableRuntime, *tlsutil.MultiCertSelector, error) {
-	rt, err := NewServerRuntime(cfg)
+	rr := &ReloadableRuntime{
+		metrics:          httpx.NewMetricsCollector(),
+		tlsCheck:         tlsCheckInterval,
+		httpRedirectAddr: normalizeOptionalRedirectAddr(cfg.HTTPRedirectAddr),
+	}
+	rt, err := newServerRuntimeInternal(cfg, rr.makeMetricsContext())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -89,12 +116,8 @@ func NewReloadableRuntime(cfg config.Config, tlsCheckInterval time.Duration) (*R
 		rt.Close()
 		return nil, nil, err
 	}
-	rr := &ReloadableRuntime{
-		tlsCheck:             tlsCheckInterval,
-		tlsListenerActive:    sel != nil,
-		ephemeralHTTPSActive: sel == nil && cfg.HTTPS,
-		httpRedirectAddr:     normalizeOptionalRedirectAddr(cfg.HTTPRedirectAddr),
-	}
+	rr.tlsListenerActive = sel != nil
+	rr.ephemeralHTTPSActive = sel == nil && cfg.HTTPS
 	rr.activeRT.Store(rt)
 	if sel != nil {
 		rr.activeCert.Store(sel)
@@ -187,7 +210,7 @@ func (rr *ReloadableRuntime) Reload(nextCfg config.Config) error {
 	rr.reloadMu.Lock()
 	defer rr.reloadMu.Unlock()
 
-	nextRT, err := NewServerRuntime(nextCfg)
+	nextRT, err := newServerRuntimeInternal(nextCfg, rr.makeMetricsContext())
 	if err != nil {
 		return err
 	}
@@ -229,8 +252,16 @@ func (rr *ReloadableRuntime) Reload(nextCfg config.Config) error {
 		}(oldACME)
 	}
 	oldRT := rr.activeRT.Swap(nextRT)
+	rr.metrics.RecordReload()
 	if oldRT != nil {
-		go oldRT.waitAndClose(30 * time.Second)
+		go func(retired *ServerRuntime) {
+			retired.waitAndClose(30 * time.Second)
+			oldSnap := retired.CollectMetricsSnapshot()
+			rr.retiredRateRejects.Add(oldSnap.RateLimitRejections)
+			rr.retiredConnRejects.Add(oldSnap.ConnLimitRejections)
+			rr.retiredCacheHits.Add(oldSnap.StaticCacheHits)
+			rr.retiredCacheMisses.Add(oldSnap.StaticCacheMisses)
+		}(oldRT)
 	}
 	return nil
 }

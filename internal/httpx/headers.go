@@ -461,5 +461,56 @@ func WriteNotFound(w http.ResponseWriter, r *http.Request, enableCORS bool) {
 	WriteNotFoundWithPolicy(w, r, &HeaderPolicy{EnableCORS: enableCORS}, "/")
 }
 
+// ClientPrefersHTML reports whether r's Accept header explicitly requests text/html
+// (browser navigation) with higher priority than application/json, so custom /50x.html
+// pages are served strictly to browsers while API/CLI callers receive plain-text/JSON errors.
+func ClientPrefersHTML(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	var htmlQ, jsonQ float64 = -1, -1
+	for _, line := range r.Header.Values("Accept") {
+		rem := line
+		for rem != "" {
+			var part string
+			part, rem, _ = strings.Cut(rem, ",")
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			media, params, hasParams := strings.Cut(part, ";")
+			media = strings.ToLower(strings.TrimSpace(media))
+			q := 1.0
+			if hasParams {
+				for params != "" {
+					var p string
+					p, params, _ = strings.Cut(params, ";")
+					k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+					if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+						v = strings.TrimSpace(v)
+						if v == "0" || v == "0.0" || v == "0.00" || v == "0.000" {
+							q = 0
+						}
+					}
+				}
+			}
+			if q <= 0 {
+				continue
+			}
+			switch {
+			case media == "text/html" || media == "application/xhtml+xml":
+				if q > htmlQ {
+					htmlQ = q
+				}
+			case media == "application/json" || strings.HasSuffix(media, "+json"):
+				if q > jsonQ {
+					jsonQ = q
+				}
+			}
+		}
+	}
+	return htmlQ > 0 && htmlQ >= jsonQ
+}
+
 // ErrInvalidHeaderRule indicates a malformed -header / "header" rule.
 var ErrInvalidHeaderRule = errors.New("invalid header rule")

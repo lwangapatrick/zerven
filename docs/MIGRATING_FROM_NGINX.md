@@ -14,7 +14,7 @@ sudo zerven validate -strict -config /etc/zerven/zerven.json
 
 > **What `0 manual-review items` means:** It means no unhandled directives were encountered under the auditor's rules. Always inspect **`CONVERTED WITH DIFFERENCE`** notes (such as single-port primary listener selection, companion `"http-redirect-addr": ":80"` port-80→HTTPS `308` redirect + `"acme-webroot"` translation, `stderr` log destination, Go stdlib TLS 1.2/1.3 cipher defaults, and outbound upstream `Host` alignment) before cutting over live traffic.
 
-**Flagged for `MANUAL REVIEW`:** dynamic modules (`load_module`), embedded scripting (`lua_*`, `*_by_lua_block`, `js_*`, `perl`), `if` / `map` / `geo` / `split_clients` control flow, regex (`~`, `~*`) and `@named` locations, Unix-socket *listeners* (`listen unix:...`; Unix-socket *upstreams* `server unix:/run/app.sock` and `proxy_pass http://unix:/run/app.sock` convert cleanly), incompatible multi-port active listeners, duplicate active `server_name` blocks, access-control & auth rules (`auth_basic` → migrate via `zerven hash-password` + `"basic-auth"`, `auth_request`, `allow`/`deny`, mTLS), response disk caching (`proxy_cache*`), FastCGI/uWSGI/gRPC (`fastcgi_pass`), sticky upstream sessions (`ip_hash`, `sticky`), dynamic `$variable` headers, and any unrecognized NGINX directive.
+**Flagged for `MANUAL REVIEW`:** dynamic modules (`load_module`), embedded scripting (`lua_*`, `*_by_lua_block`, `js_*`, `perl`), `if` / `map` / `geo` / `split_clients` control flow, regex (`~`, `~*`) and `@named` locations, Unix-socket *listeners* (`listen unix:...`; Unix-socket *upstreams* `server unix:/run/app.sock` and `proxy_pass http://unix:/run/app.sock` convert cleanly), incompatible multi-port active listeners, duplicate active `server_name` blocks, access-control & auth rules (`auth_basic` → migrate via `zerven hash-password` + `"basic-auth"`, `auth_request`, `allow`/`deny`, mTLS), response disk caching (`proxy_cache*`), FastCGI/uWSGI/gRPC (`fastcgi_pass`), cookie/custom-key sticky upstream sessions (`sticky`, `hash`; `ip_hash` converts cleanly to `"lb-strategy": "ip-hash"`), dynamic `$variable` headers, and any unrecognized NGINX directive.
 
 ### Middleware & Custom Logic Boundary
 
@@ -144,6 +144,10 @@ sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/zerven.sh
 | `proxy_pass http://unix:/run/gunicorn.sock:/;` | `"proxy": ["strip:/api/=unix:/run/gunicorn.sock"]` |
 | `proxy_pass http://127.0.0.1:8000;` *(keep prefix)* | `"proxy": ["/api/=http://127.0.0.1:8000"]` |
 | `proxy_read_timeout 180s;` | `"proxy-timeout": "3m0s"` (or `-proxy-timeout 3m`) |
+| `ip_hash;` | `"lb-strategy": "ip-hash"` (or `-lb-strategy ip-hash`) |
+| `limit_conn perip 20;` / `limit_conn perserver 500;` | `"max-conns-per-ip": 20` / `"max-conns": 500` |
+| `stub_status;` | `"metrics": true` (or `-metrics`, Prometheus `/metrics`) |
+| `error_page 500 502 503 504 /50x.html;` | Automatic `*os.Root`-confined `/50x.html` for HTML browser clients |
 | `listen 80; location /.well-known/acme-challenge/ { root /var/www/certbot; } return 301 https://...;` | `"http-redirect-addr": ":80", "acme-webroot": "/var/www/certbot"` |
 | `client_max_body_size 10m;` | `"max-body-bytes": 10485760` (or `-max-body-bytes`) |
 | `set_real_ip_from 10.0.0.0/8;` | `"trusted-proxies": ["10.0.0.0/8"]` (or `-trusted-proxies`) |

@@ -40,6 +40,9 @@ type Config struct {
 	RewriteSpecs           []string
 	RatePerSec             float64
 	RateBurst              int
+	MaxConns               int
+	MaxConnsPerIP          int
+	EnableMetrics          bool
 	TrustProxy             bool
 	TrustedProxies         []string
 	MaxBodyBytes           int64

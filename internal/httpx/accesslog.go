@@ -155,8 +155,23 @@ type IdentityResolver func(r *http.Request) (clientIP, host string)
 
 // WrapAccessLogger wraps inner with text or single-line JSON access logging (omitting raw query strings).
 func WrapAccessLogger(inner http.Handler, quiet bool, logFormat string, resolveID IdentityResolver) http.Handler {
-	if quiet {
+	return WrapAccessLoggerWithMetrics(inner, quiet, logFormat, resolveID, nil)
+}
+
+// WrapAccessLoggerWithMetrics wraps inner with access logging and optional lock-free Prometheus status/byte accounting.
+func WrapAccessLoggerWithMetrics(inner http.Handler, quiet bool, logFormat string, resolveID IdentityResolver, metrics *MetricsCollector) http.Handler {
+	if quiet && metrics == nil {
 		return inner
+	}
+	if quiet {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := &statusRecorder{ResponseWriter: w}
+			inner.ServeHTTP(rec, r)
+			if rec.status == 0 {
+				rec.status = http.StatusOK
+			}
+			metrics.RecordResponse(rec.status, rec.bytes)
+		})
 	}
 	var jsonLog *log.Logger
 	if logFormat == "json" {
@@ -179,6 +194,7 @@ func WrapAccessLogger(inner http.Handler, quiet bool, logFormat string, resolveI
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}
+		metrics.RecordResponse(rec.status, rec.bytes)
 		if jsonLog != nil {
 			line, err := json.Marshal(AccessLogEntry{
 				Timestamp:  start.UTC(),

@@ -24,7 +24,23 @@ const (
 	// DefaultProxyResponseHeaderTimeout is the default 60s timeout waiting for an upstream's first response header.
 	DefaultProxyResponseHeaderTimeout = 60 * time.Second
 	defaultPassiveDeadCooldown        = 10 * time.Second
+	defaultPassiveMaxFails            = 2
 )
+
+var errRetryUpstream5xx = errors.New("upstream returned retryable 502/503/504")
+
+// BackendMetricsSnapshot reports lock-free per-backend health and request counters for Prometheus /metrics.
+type BackendMetricsSnapshot struct {
+	Prefix        string
+	Backend       string
+	Healthy       bool
+	InFlight      int64
+	RequestsTotal uint64
+	FailuresTotal uint64
+}
+
+// GatewayErrorWriter renders an optional custom HTML error page (e.g. /50x.html) when an upstream gateway fails.
+type GatewayErrorWriter func(w http.ResponseWriter, r *http.Request, status int, foldedPath, clientIP, note, plainMsg string) bool
 
 type upstreamNode struct {
 	target        *url.URL
@@ -32,8 +48,11 @@ type upstreamNode struct {
 	isUnix        bool
 	healthOK      atomic.Bool
 	deadUntilNano atomic.Int64
+	consecFails   atomic.Int32
 	warned404     atomic.Bool
 	inflight      atomic.Int64
+	requestsTotal atomic.Uint64
+	failuresTotal atomic.Uint64
 	proxy         *httputil.ReverseProxy
 }
 
@@ -50,12 +69,14 @@ type UpstreamPool struct {
 	HealthPath            string
 	HealthInterval        time.Duration
 	PassiveCooldown       time.Duration
+	PassiveMaxFails       int
 	ResponseHeaderTimeout time.Duration
 	WriteIdleTimeout      time.Duration
 	ReadIdleTimeout       time.Duration
 	DebugHeaders          bool
 	EnableCompression     bool
 	HeaderPolicy          *httpx.HeaderPolicy
+	GatewayError          GatewayErrorWriter
 	TrustProxy            bool
 	TrustedNets           []*net.IPNet
 	MaxBodyBytes          int64
@@ -236,6 +257,57 @@ func (p *UpstreamPool) effectivePassiveCooldown() time.Duration {
 	return defaultPassiveDeadCooldown
 }
 
+func (p *UpstreamPool) effectivePassiveMaxFails() int32 {
+	if p.PassiveMaxFails > 0 {
+		return int32(p.PassiveMaxFails)
+	}
+	return defaultPassiveMaxFails
+}
+
+// MetricsSnapshots returns a point-in-time lock-free snapshot of all backend nodes in p.
+func (p *UpstreamPool) MetricsSnapshots() []BackendMetricsSnapshot {
+	if p == nil || len(p.nodes) == 0 {
+		return nil
+	}
+	nowNano := time.Now().UnixNano()
+	out := make([]BackendMetricsSnapshot, 0, len(p.nodes))
+	for _, n := range p.nodes {
+		out = append(out, BackendMetricsSnapshot{
+			Prefix:        p.Prefix,
+			Backend:       n.label,
+			Healthy:       n.isHealthy(nowNano),
+			InFlight:      n.inflight.Load(),
+			RequestsTotal: n.requestsTotal.Load(),
+			FailuresTotal: n.failuresTotal.Load(),
+		})
+	}
+	return out
+}
+
+func (p *UpstreamPool) writeGatewayFailure(w http.ResponseWriter, r *http.Request, ing *ingress.IngressRequest, status int, note, plainMsg string) {
+	folded := "/"
+	clientIP := ""
+	if ing != nil {
+		if ing.FoldedPath != "" {
+			folded = ing.FoldedPath
+		}
+		clientIP = ing.Client.ClientIP
+	}
+	if p.GatewayError != nil && httpx.ClientPrefersHTML(r) {
+		if p.GatewayError(w, r, status, folded, clientIP, note, plainMsg) {
+			return
+		}
+	}
+	if p.HeaderPolicy != nil {
+		p.HeaderPolicy.Apply(w.Header(), r, folded, false)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if note != "" {
+		httpx.SetNote(w, note)
+	}
+	http.Error(w, plainMsg, status)
+}
+
 func (p *UpstreamPool) effectiveResponseHeaderTimeout() time.Duration {
 	if p.ResponseHeaderTimeout > 0 {
 		return p.ResponseHeaderTimeout
@@ -261,8 +333,8 @@ func (p *UpstreamPool) effectiveReadIdleTimeout() time.Duration {
 // or health loops, returning the canonicalized RoutePrefixes in declaration order.
 func InspectProxySpecsWithPrefixes(scope string, specs []string, strategy string) ([]ingress.RoutePrefix, []string, error) {
 	st := strings.ToLower(strings.TrimSpace(strategy))
-	if st != "" && st != "round-robin" && st != "least-conn" {
-		return nil, nil, fmt.Errorf("%sunsupported -lb-strategy %q (expected round-robin or least-conn)", scope, strategy)
+	if st != "" && st != "round-robin" && st != "least-conn" && st != "ip-hash" {
+		return nil, nil, fmt.Errorf("%sunsupported -lb-strategy %q (expected round-robin, least-conn, or ip-hash)", scope, strategy)
 	}
 	var prefixes []ingress.RoutePrefix
 	var warnings []string
@@ -325,8 +397,8 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 	if strategy == "" {
 		strategy = "round-robin"
 	}
-	if strategy != "round-robin" && strategy != "least-conn" {
-		return nil, fmt.Errorf("unsupported -lb-strategy %q (expected round-robin or least-conn)", strategy)
+	if strategy != "round-robin" && strategy != "least-conn" && strategy != "ip-hash" {
+		return nil, fmt.Errorf("unsupported -lb-strategy %q (expected round-robin, least-conn, or ip-hash)", strategy)
 	}
 
 	pool := &UpstreamPool{
@@ -454,6 +526,24 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			},
 		}
 		rp.ModifyResponse = func(resp *http.Response) error {
+			if resp.StatusCode == http.StatusBadGateway ||
+				resp.StatusCode == http.StatusServiceUnavailable ||
+				resp.StatusCode == http.StatusGatewayTimeout {
+				node.failuresTotal.Add(1)
+				if len(pool.nodes) > 1 && node.consecFails.Add(1) >= pool.effectivePassiveMaxFails() {
+					node.deadUntilNano.Store(time.Now().Add(pool.effectivePassiveCooldown()).UnixNano())
+				}
+				if resp.Request != nil {
+					if failedPtr, ok := resp.Request.Context().Value(retrySignalKey{}).(*bool); ok && failedPtr != nil {
+						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+						_ = resp.Body.Close()
+						return errRetryUpstream5xx
+					}
+				}
+			} else if resp.StatusCode < 500 {
+				node.consecFails.Store(0)
+			}
+
 			var clientID ingress.ClientIdentity
 			foldedPath := "/"
 			var inReq *http.Request
@@ -522,6 +612,17 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 				return
 			}
 
+			if errors.Is(err, errRetryUpstream5xx) {
+				if failedPtr, ok := r.Context().Value(retrySignalKey{}).(*bool); ok && failedPtr != nil {
+					if rst, isRST := w.(*responseStartedTracker); !isRST || !rst.started {
+						*failedPtr = true
+						return
+					}
+				}
+			}
+
+			node.failuresTotal.Add(1)
+			node.consecFails.Add(1)
 			node.deadUntilNano.Store(time.Now().Add(pool.effectivePassiveCooldown()).UnixNano())
 			if failedPtr, ok := r.Context().Value(retrySignalKey{}).(*bool); ok && failedPtr != nil {
 				if rst, isRST := w.(*responseStartedTracker); !isRST || !rst.started {
@@ -529,7 +630,8 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 					return
 				}
 			}
-			http.Error(w, "bad gateway: upstream unavailable", http.StatusBadGateway)
+			ing, _ := r.Context().Value(ingressContextKey{}).(*ingress.IngressRequest)
+			pool.writeGatewayFailure(w, r, ing, http.StatusBadGateway, "502-bad-gateway", "bad gateway: upstream unavailable")
 		}
 		node.proxy = rp
 		pool.nodes = append(pool.nodes, node)
@@ -583,6 +685,7 @@ func (p *UpstreamPool) healthLoop() {
 						log.Printf("lb notice: upstream %s returned 404 for health path %q; treating node as alive (configure -lb-health-path or set \"\" to disable)", n.label, p.HealthPath)
 					}
 					n.healthOK.Store(true)
+					n.consecFails.Store(0)
 					n.deadUntilNano.Store(0)
 					continue
 				}
@@ -591,6 +694,7 @@ func (p *UpstreamPool) healthLoop() {
 					resp.StatusCode == http.StatusForbidden
 				n.healthOK.Store(ok)
 				if ok {
+					n.consecFails.Store(0)
 					n.deadUntilNano.Store(0)
 				}
 			}
@@ -598,12 +702,23 @@ func (p *UpstreamPool) healthLoop() {
 	}
 }
 
-func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool) (*upstreamNode, int) {
+func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool, clientIP string) (*upstreamNode, int) {
 	total := len(p.nodes)
 	if total == 0 {
 		return nil, 0
 	}
 	nowNano := time.Now().UnixNano()
+	if p.Strategy == "ip-hash" {
+		key := ingress.NormalizeClientBucketKey(clientIP)
+		base := int(ingress.FNV1a64String(key) % uint64(total))
+		for i := 0; i < total; i++ {
+			cand := p.nodes[(base+i)%total]
+			if !excluded[cand] && cand.isHealthy(nowNano) {
+				return cand, base
+			}
+		}
+		return nil, base
+	}
 	start := int(p.rrCounter.Add(1)-1) % total
 	if p.Strategy == "least-conn" {
 		var best *upstreamNode
@@ -705,7 +820,7 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 
 	excluded := make(map[*upstreamNode]bool, len(p.nodes))
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		node, startIdx := p.pickNode(excluded)
+		node, startIdx := p.pickNode(excluded, ing.Client.ClientIP)
 		if node == nil {
 			total := len(p.nodes)
 			for i := 0; i < total; i++ {
@@ -721,6 +836,7 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		}
 
 		excluded[node] = true
+		node.requestsTotal.Add(1)
 		node.inflight.Add(1)
 
 		if idempotent && attempt+1 < maxAttempts {
@@ -761,8 +877,7 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		return
 	}
 
-	httpx.SetNote(w, "503-all-upstreams-down")
-	http.Error(w, "service unavailable: all upstream backends failed", http.StatusServiceUnavailable)
+	p.writeGatewayFailure(w, r, ing, http.StatusServiceUnavailable, "503-all-upstreams-down", "service unavailable: all upstream backends failed")
 }
 
 func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, defaultStrip bool, extraOpts ...func(*UpstreamPool)) ([]*UpstreamPool, error) {
