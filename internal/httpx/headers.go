@@ -281,23 +281,36 @@ func (p *HeaderPolicy) applyMatchingRules(h http.Header, foldedPath string, allo
 	}
 }
 
+var (
+	hdrValNosniff           = []string{"nosniff"}[:1:1]
+	hdrValSameOrigin        = []string{"SAMEORIGIN"}[:1:1]
+	hdrValReferrerPolicy    = []string{"strict-origin-when-cross-origin"}[:1:1]
+	hdrValPermissionsPolicy = []string{defaultPermissionsPolicy}[:1:1]
+	hdrValHSTS              = []string{defaultHSTSValue}[:1:1]
+	hdrValCORSWildcard      = []string{"*"}[:1:1]
+	hdrValCORSMethods       = []string{"GET, HEAD, OPTIONS"}[:1:1]
+	hdrValCORSExpose        = []string{defaultCORSExposeHeaders}[:1:1]
+)
+
 // Apply writes zerven's default security headers, optional CORS headers, and any matching
 // custom `-header` overrides/suppressions onto h.
 func (p *HeaderPolicy) Apply(h http.Header, r *http.Request, foldedPath string, allowCacheCtrl bool) {
 	ep := p.Effective()
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("X-Frame-Options", "SAMEORIGIN")
-	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-	h.Set("Permissions-Policy", defaultPermissionsPolicy)
+	h["X-Content-Type-Options"] = hdrValNosniff
+	h["X-Frame-Options"] = hdrValSameOrigin
+	h["Referrer-Policy"] = hdrValReferrerPolicy
+	h["Permissions-Policy"] = hdrValPermissionsPolicy
 	if ShouldEmitHSTS(r) {
-		h.Set("Strict-Transport-Security", defaultHSTSValue)
+		h["Strict-Transport-Security"] = hdrValHSTS
 	}
 	if ep.EnableCORS {
-		h.Set("Access-Control-Allow-Origin", "*")
-		h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-		h.Set("Access-Control-Expose-Headers", defaultCORSExposeHeaders)
+		h["Access-Control-Allow-Origin"] = hdrValCORSWildcard
+		h["Access-Control-Allow-Methods"] = hdrValCORSMethods
+		h["Access-Control-Expose-Headers"] = hdrValCORSExpose
 	}
-	ep.applyMatchingRules(h, foldedPath, allowCacheCtrl)
+	if len(ep.Rules) > 0 {
+		ep.applyMatchingRules(h, foldedPath, allowCacheCtrl)
+	}
 }
 
 // ApplyProxyResponse applies baseline security & CORS headers to an upstream reverse-proxy

@@ -50,6 +50,7 @@ type UpstreamPool struct {
 	WriteIdleTimeout      time.Duration
 	ReadIdleTimeout       time.Duration
 	DebugHeaders          bool
+	EnableCompression     bool
 	HeaderPolicy          *httpx.HeaderPolicy
 	TrustProxy            bool
 	TrustedNets           []*net.IPNet
@@ -443,6 +444,9 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 			if pool.HeaderPolicy != nil {
 				pool.HeaderPolicy.ApplyProxyResponse(resp.Header, inReq, foldedPath)
 			}
+			if pool.EnableCompression && httpx.IsCompressibleContentType(resp.Header.Get("Content-Type")) {
+				httpx.AddVaryToken(resp.Header, "Accept-Encoding")
+			}
 			if debugHeaders {
 				resp.Header.Set("X-Upstream-Backend", node.label)
 			}
@@ -645,6 +649,8 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		maxAttempts = len(p.nodes)
 	}
 
+	useProxyGzip := shouldWrapProxyGzip(p.EnableCompression, upgrade, r)
+
 	excluded := make(map[*upstreamNode]bool, len(p.nodes))
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		node, startIdx := p.pickNode(excluded)
@@ -668,19 +674,37 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		if idempotent && attempt+1 < maxAttempts {
 			dialFailed := false
 			rst := &responseStartedTracker{ResponseWriter: outW}
+			attemptW := http.ResponseWriter(rst)
+			var gzW *proxyGzipResponseWriter
+			if useProxyGzip {
+				gzW = &proxyGzipResponseWriter{ResponseWriter: rst}
+				attemptW = gzW
+			}
 			ctx := context.WithValue(baseCtx, retrySignalKey{}, &dialFailed)
 			reqAttempt := r.Clone(ctx)
-			node.proxy.ServeHTTP(rst, reqAttempt)
+			node.proxy.ServeHTTP(attemptW, reqAttempt)
 			node.inflight.Add(-1)
 			if dialFailed && !rst.started {
 				continue
+			}
+			if gzW != nil {
+				gzW.Close()
 			}
 			httpx.SetNote(w, "lb->"+node.label)
 			return
 		}
 
+		attemptW := outW
+		var gzW *proxyGzipResponseWriter
+		if useProxyGzip {
+			gzW = &proxyGzipResponseWriter{ResponseWriter: outW}
+			attemptW = gzW
+		}
 		httpx.SetNote(w, "lb->"+node.label)
-		node.proxy.ServeHTTP(outW, r.Clone(baseCtx))
+		node.proxy.ServeHTTP(attemptW, r.Clone(baseCtx))
+		if gzW != nil {
+			gzW.Close()
+		}
 		node.inflight.Add(-1)
 		return
 	}

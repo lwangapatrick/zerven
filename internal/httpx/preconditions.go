@@ -1,30 +1,52 @@
 package httpx
 
 import (
-	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// FormatStrongETag formats an RFC 9110 strong entity-tag for an exact byte representation.
-// Pass a non-empty variant (e.g. "br", "zstd", "gzip") for compressed representations so
-// distinct Content-Encoding payloads never collide on the same validator.
-func FormatStrongETag(modNano, size int64, variant string) string {
-	if variant == "" {
-		return fmt.Sprintf(`"%x-%x"`, modNano, size)
+func formatEntityTag(weak bool, modNano, size int64, variant string) string {
+	var buf [64]byte
+	b := buf[:0]
+	if weak {
+		b = append(b, 'W', '/', '"')
+	} else {
+		b = append(b, '"')
 	}
-	return fmt.Sprintf(`"%x-%x-%s"`, modNano, size, variant)
+	b = strconv.AppendInt(b, modNano, 16)
+	b = append(b, '-')
+	b = strconv.AppendInt(b, size, 16)
+	if variant != "" {
+		b = append(b, '-')
+		b = append(b, variant...)
+	}
+	b = append(b, '"')
+	return string(b)
+}
+
+// FormatStrongETag formats an RFC 9110 strong entity-tag for an exact byte representation
+// using a stack buffer without fmt.Sprintf reflection.
+func FormatStrongETag(modNano, size int64, variant string) string {
+	return formatEntityTag(false, modNano, size, variant)
 }
 
 // FormatWeakETag formats an RFC 9110 weak entity-tag (used for dynamically streamed gzip
 // where exact output framing is not materialized prior to header transmission).
 func FormatWeakETag(modNano, size int64, variant string) string {
-	if variant == "" {
-		return fmt.Sprintf(`W/"%x-%x"`, modNano, size)
+	return formatEntityTag(true, modNano, size, variant)
+}
+
+// WeakenETag converts a strong RFC 9110 entity-tag (`"..."`) into its weak form (`W/"..."`)
+// when an intermediate encoder dynamically transforms the response body (e.g. live proxy gzip).
+func WeakenETag(etag string) string {
+	tag, rem := scanETag(etag)
+	if tag == "" || strings.TrimSpace(rem) != "" || strings.HasPrefix(tag, "W/") {
+		return etag
 	}
-	return fmt.Sprintf(`W/"%x-%x-%s"`, modNano, size, variant)
+	return "W/" + tag
 }
 
 func isETagChar(b byte) bool {
@@ -163,8 +185,12 @@ func EvaluatePreconditions(w http.ResponseWriter, r *http.Request, etag string, 
 	}
 
 	// Step 1: If-Match (RFC 9110 §13.1.1 — requires strong comparison).
-	if imVals := r.Header.Values("If-Match"); len(imVals) > 0 {
-		im := strings.TrimSpace(strings.Join(imVals, ", "))
+	if imVals := r.Header["If-Match"]; len(imVals) > 0 {
+		im := imVals[0]
+		if len(imVals) > 1 {
+			im = strings.Join(imVals, ", ")
+		}
+		im = strings.TrimSpace(im)
 		if im != "" {
 			matched := (im == "*" && (etag != "" || hasLastMod)) || (etag != "" && ETagStrongMatch(im, etag))
 			if !matched {
@@ -185,8 +211,12 @@ func EvaluatePreconditions(w http.ResponseWriter, r *http.Request, etag string, 
 	}
 
 	// Step 3: If-None-Match (RFC 9110 §13.1.2 — weak comparison; when present, overrides If-Modified-Since).
-	if inmVals := r.Header.Values("If-None-Match"); len(inmVals) > 0 {
-		inm := strings.TrimSpace(strings.Join(inmVals, ", "))
+	if inmVals := r.Header["If-None-Match"]; len(inmVals) > 0 {
+		inm := inmVals[0]
+		if len(inmVals) > 1 {
+			inm = strings.Join(inmVals, ", ")
+		}
+		inm = strings.TrimSpace(inm)
 		if inm != "" {
 			matched := (inm == "*" && (etag != "" || hasLastMod)) || (etag != "" && ETagWeakMatch(inm, etag))
 			if matched {

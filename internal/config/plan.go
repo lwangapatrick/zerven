@@ -23,6 +23,7 @@ import (
 type SitePlan struct {
 	Scope             string
 	Cfg               Config
+	SuppressHSTS      bool
 	HasStaticRoot     bool
 	RootAbs           string
 	RootReal          string
@@ -178,6 +179,7 @@ func CompileSingleSitePlan(scope string, cfg Config, allowProxyOnly, emitRuntime
 	return &SitePlan{
 		Scope:             scope,
 		Cfg:               cfg,
+		SuppressHSTS:      cfg.HTTPS,
 		HasStaticRoot:     hasStaticRoot,
 		RootAbs:           rootAbs,
 		RootReal:          rootReal,
@@ -263,6 +265,7 @@ func CompileServerPlan(cfg Config, emitRuntimeLogs bool) (*ServerPlan, []string,
 		if sErr != nil {
 			return nil, nil, sErr
 		}
+		sp.SuppressHSTS = cfg.HTTPS
 		warnings = append(warnings, sw...)
 		sites = append(sites, NamedSitePlan{
 			RawHost: rawHost,
@@ -279,6 +282,7 @@ func CompileServerPlan(cfg Config, emitRuntimeLogs bool) (*ServerPlan, []string,
 		if dErr != nil {
 			return nil, nil, dErr
 		}
+		sp.SuppressHSTS = cfg.HTTPS
 		warnings = append(warnings, dw...)
 		fallback = sp
 	}
