@@ -297,10 +297,10 @@ var ServerOptions = []OptionSpec{
 	},
 	{
 		Key:           "lb-strategy",
-		Usage:         "Load-balancing strategy: round-robin or least-conn",
+		Usage:         "Load-balancing strategy: round-robin, least-conn, or ip-hash",
 		InheritToSite: true,
 		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
-			fs.StringVar(&b.Cfg.LBStrategy, "lb-strategy", "round-robin", "Load-balancing strategy: round-robin or least-conn")
+			fs.StringVar(&b.Cfg.LBStrategy, "lb-strategy", "round-robin", "Load-balancing strategy: round-robin, least-conn, or ip-hash")
 		},
 		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
 			return decodeNonNull(raw, func(v string) {
@@ -422,6 +422,54 @@ var ServerOptions = []OptionSpec{
 			})
 		},
 		Inherit: func(parent Config, site *Config) { site.RateBurst = parent.RateBurst },
+	},
+	{
+		Key:           "max-conns",
+		Usage:         "Maximum concurrent in-flight HTTP/SSE/WebSocket streams per site (0 = unlimited)",
+		InheritToSite: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.IntVar(&b.Cfg.MaxConns, "max-conns", 0, "Maximum concurrent in-flight HTTP/SSE/WebSocket streams per site (0 = unlimited)")
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v int) {
+				if !explicit {
+					dst.MaxConns = v
+				}
+			})
+		},
+		Inherit: func(parent Config, site *Config) { site.MaxConns = parent.MaxConns },
+	},
+	{
+		Key:           "max-conns-per-ip",
+		Usage:         "Maximum concurrent in-flight HTTP/SSE/WebSocket streams per client IP / IPv6 /64 (0 = unlimited)",
+		InheritToSite: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.IntVar(&b.Cfg.MaxConnsPerIP, "max-conns-per-ip", 0, "Maximum concurrent in-flight HTTP/SSE/WebSocket streams per client IP / IPv6 /64 (0 = unlimited)")
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v int) {
+				if !explicit {
+					dst.MaxConnsPerIP = v
+				}
+			})
+		},
+		Inherit: func(parent Config, site *Config) { site.MaxConnsPerIP = parent.MaxConnsPerIP },
+	},
+	{
+		Key:          "metrics",
+		Usage:        "Expose zero-dependency Prometheus /metrics (restricted to loopback or -basic-auth)",
+		IsBool:       true,
+		ListenerOnly: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.BoolVar(&b.Cfg.EnableMetrics, "metrics", false, "Expose zero-dependency Prometheus /metrics (restricted to loopback or -basic-auth)")
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v bool) {
+				if !explicit {
+					dst.EnableMetrics = v
+				}
+			})
+		},
 	},
 	{
 		Key:           "trust-proxy",

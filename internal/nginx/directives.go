@@ -13,7 +13,7 @@ import (
 	"github.com/lwangapatrick/zerven/v2/internal/proxy"
 )
 
-func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, httpDefaults exportedJSONConfig) (sv nginxServerIR, isHTTPSRedirectStub bool, stubACMEWebroot string, stubACMEItemIdx int) {
+func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, connZones map[string]string, httpDefaults exportedJSONConfig) (sv nginxServerIR, isHTTPSRedirectStub bool, stubACMEWebroot string, stubACMEItemIdx int) {
 	sv.listenerKeys = make(map[string]bool)
 	sv.tlsCertItemIdx = -1
 	sv.tlsKeyItemIdx = -1
@@ -50,9 +50,9 @@ func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string
 			}
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, strings.Join(sv.hosts, ","), "mapped server_name to virtual host")
 		case "location":
-			auditLocationBlock(res, st, &sv.cfg, upstreams, &sv)
+			auditLocationBlock(res, st, &sv.cfg, upstreams, connZones, &sv)
 		default:
-			auditCommonDirective(res, st, &sv.cfg, "/", upstreams, &sv)
+			auditCommonDirective(res, st, &sv.cfg, "/", upstreams, connZones, &sv)
 		}
 	}
 
@@ -250,7 +250,7 @@ func isPurePort80HTTPSRedirectStub(stmts []nginxStmt) bool {
 	return hasHTTPSReturn
 }
 
-func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream, sv *nginxServerIR) {
+func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exportedJSONConfig, upstreams map[string]parsedUpstream, connZones map[string]string, sv *nginxServerIR) {
 	locPrefix, locMod := parseLocationHeader(locStmt.Args[1:])
 	if locPrefix == "" || locStmt.Block == nil {
 		auditManualSubtree(res, locStmt, "malformed location block", "child directive inside malformed location block")
@@ -279,10 +279,10 @@ func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exported
 			continue
 		}
 		if lst.Args[0] == "location" {
-			auditLocationBlock(res, lst, cfg, upstreams, sv)
+			auditLocationBlock(res, lst, cfg, upstreams, connZones, sv)
 			continue
 		}
-		auditCommonDirective(res, lst, cfg, locPrefix, upstreams, sv)
+		auditCommonDirective(res, lst, cfg, locPrefix, upstreams, connZones, sv)
 	}
 }
 
@@ -390,7 +390,7 @@ func auditListenDirective(res *NginxImportResult, st nginxStmt, sv *nginxServerI
 		fmt.Sprintf("listener (%s, %s) is selected via '-addr %s' or systemd ExecStart rather than zerven.json", target, modeTag, target))
 }
 
-func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream, sv *nginxServerIR) {
+func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream, connZones map[string]string, sv *nginxServerIR) {
 	if len(st.Args) == 0 {
 		return
 	}
@@ -548,8 +548,65 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 			"uses site-wide per-IP token-bucket rate limit from limit_req_zone")
 
 	case "limit_conn":
+		if cfg != nil && len(st.Args) == 3 {
+			zoneName := strings.TrimSpace(st.Args[1])
+			nConns, nErr := strconv.Atoi(strings.TrimSpace(st.Args[2]))
+			keyExpr := connZones[zoneName]
+			if nErr == nil && nConns > 0 && keyExpr != "" {
+				if keyExpr == "$server_name" {
+					if nConns > cfg.MaxConns {
+						cfg.MaxConns = nConns
+					}
+					res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("max-conns=%d", nConns),
+						"mapped $server_name limit_conn to site-wide active stream concurrency cap ('max-conns')")
+				} else {
+					if nConns > cfg.MaxConnsPerIP {
+						cfg.MaxConnsPerIP = nConns
+					}
+					res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("max-conns-per-ip=%d", nConns),
+						"mapped per-client limit_conn to IPv4 / IPv6-/64 active stream concurrency cap ('max-conns-per-ip')")
+				}
+				return
+			}
+		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			"concurrent per-IP connection cap (limit_conn) has no zerven equivalent")
+			"limit_conn references an undeclared or unsupported limit_conn_zone — configure 'max-conns' / 'max-conns-per-ip' manually")
+
+	case "limit_conn_status", "limit_req_status":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "429/503",
+			"zerven returns 429 Too Many Requests for per-IP rate/connection caps and 503 Service Unavailable for site-wide max-conns")
+
+	case "open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses", "open_file_cache_errors":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "StaticAssetCache",
+			"zerven maintains a built-in *os.Root metadata, sidecar, ETag & hot-bytes RAM cache with instant timestamp invalidation")
+
+	case "stub_status":
+		if cfg != nil && (len(st.Args) == 1 || (len(st.Args) == 2 && st.Args[1] == "on")) {
+			cfg.Metrics = true
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "metrics=true",
+				"enabled zero-dependency Prometheus /metrics endpoint (restricted to loopback or -basic-auth) in place of NGINX stub_status")
+			return
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "", "unrecognized stub_status syntax")
+
+	case "proxy_next_upstream":
+		hasNonIdempotent := false
+		for _, a := range st.Args[1:] {
+			if a == "non_idempotent" {
+				hasNonIdempotent = true
+			}
+		}
+		if hasNonIdempotent {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+				"proxy_next_upstream 'non_idempotent' retries POST/mutating requests — zerven restricts automatic failover to bodyless idempotent GET/HEAD/OPTIONS")
+			return
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "idempotent-retry",
+			"zerven retries bodyless idempotent GET/HEAD/OPTIONS requests on transport errors and HTTP 502/503/504 with max_fails=2 passive hysteresis")
+
+	case "proxy_next_upstream_tries", "proxy_next_upstream_timeout":
+		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "idempotent-retry",
+			"zerven bounds failover attempts to at most once per configured backend within proxy-timeout")
 
 	case "rewrite":
 		if cfg != nil {
@@ -709,8 +766,14 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 				"zerven serves /404.html with HTTP 404 automatically in non-SPA static mode (or /index.html in -spa mode)")
 			return
 		}
+		if isSupported50xErrorPageDirective(st.Args[1:]) {
+			target := st.Args[len(st.Args)-1]
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, target,
+				"zerven serves *os.Root-confined /50x.html (/502.html, /503.html, /504.html) automatically on upstream gateway failures when browser Accept prefers text/html")
+			return
+		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			"custom error_page template is not configurable (zerven serves /404.html in static mode, /index.html in -spa mode, or plain-text 404/502 responses)")
+			"custom error_page template is not configurable (zerven serves /404.html in static mode, /50x.html on gateway errors for HTML clients, or /index.html in -spa mode)")
 
 	case "server_tokens", "charset":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "handled automatically by zerven defaults")
@@ -765,6 +828,28 @@ func isBuiltinSecurityHeader(hdr string) bool {
 		return true
 	}
 	return false
+}
+
+func isSupported50xErrorPageDirective(args []string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	target := args[len(args)-1]
+	switch target {
+	case "/50x.html", "/502.html", "/503.html", "/504.html":
+	default:
+		return false
+	}
+	has5xx := false
+	for _, code := range args[:len(args)-1] {
+		switch code {
+		case "500", "502", "503", "504":
+			has5xx = true
+		default:
+			return false
+		}
+	}
+	return has5xx
 }
 
 func isStrict404TryFiles(args []string) bool {

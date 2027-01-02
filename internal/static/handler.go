@@ -437,6 +437,10 @@ func ServeStaticErrorDocument(w http.ResponseWriter, r *http.Request, staticRoot
 	}
 	outW := httpx.NewSlidingWriteDeadlineWriter(w, writeIdle)
 	compressible := opts.EnableCompression && httpx.IsCompressibleExt(relPath)
+	errCacheCtrl := "no-cache"
+	if statusCode >= 500 {
+		errCacheCtrl = "no-store"
+	}
 
 	// Do not negotiate Range on error documents; inspect Accept-Encoding directly.
 	if compressible {
@@ -458,7 +462,7 @@ func ServeStaticErrorDocument(w http.ResponseWriter, r *http.Request, staticRoot
 			if scLfi, err := staticRoot.Lstat(scRel); err == nil && scLfi.Mode().IsRegular() {
 				if scFile, scInfo, ok := OpenSameInodeInRoot(staticRoot, scRel, scLfi); ok && scInfo.Mode().IsRegular() {
 					pol.Apply(h, r, folded, false)
-					h.Set("Cache-Control", "no-cache")
+					h.Set("Cache-Control", errCacheCtrl)
 					h.Set("Content-Type", httpx.MIMEForPath(relPath))
 					httpx.AddVaryToken(h, "Accept-Encoding")
 					h.Set("Content-Encoding", cand.Name)
@@ -488,7 +492,7 @@ func ServeStaticErrorDocument(w http.ResponseWriter, r *http.Request, staticRoot
 		defer func() { _ = rawFile.Close() }()
 
 		pol.Apply(h, r, folded, false)
-		h.Set("Cache-Control", "no-cache")
+		h.Set("Cache-Control", errCacheCtrl)
 		h.Set("Content-Type", httpx.MIMEForPath(relPath))
 		httpx.AddVaryToken(h, "Accept-Encoding")
 		if note != "" {
@@ -520,7 +524,7 @@ func ServeStaticErrorDocument(w http.ResponseWriter, r *http.Request, staticRoot
 	defer func() { _ = rawFile.Close() }()
 
 	pol.Apply(h, r, folded, false)
-	h.Set("Cache-Control", "no-cache")
+	h.Set("Cache-Control", errCacheCtrl)
 	h.Set("Content-Type", httpx.MIMEForPath(relPath))
 	h.Set("Content-Length", strconv.FormatInt(openedInfo.Size(), 10))
 	if note != "" {

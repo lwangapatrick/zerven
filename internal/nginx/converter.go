@@ -33,6 +33,9 @@ type exportedJSONConfig struct {
 	Rewrite          []string                      `json:"rewrite,omitempty"`
 	Rate             float64                       `json:"rate,omitempty"`
 	Burst            int                           `json:"burst,omitempty"`
+	MaxConns         int                           `json:"max-conns,omitempty"`
+	MaxConnsPerIP    int                           `json:"max-conns-per-ip,omitempty"`
+	Metrics          bool                          `json:"metrics,omitempty"`
 	MaxBodyBytes     *int64                        `json:"max-body-bytes,omitempty"`
 	TLSCert          string                        `json:"tls-cert,omitempty"`
 	TLSKey           string                        `json:"tls-key,omitempty"`
@@ -168,6 +171,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 	}
 
 	upstreams := make(map[string]parsedUpstream)
+	connZones := make(map[string]string)
 	var globalRate float64
 	httpMaxBody := nginxDefaultClientMaxBytes // Preserve NGINX's 1m default when omitted rather than opening unlimited 0!
 	var globalGzip *bool
@@ -186,8 +190,8 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, st.Args[1], fmt.Sprintf("parsed upstream pool %q", st.Args[1]))
 				up := auditUpstreamBlock(res, st, st.Block)
 				upstreams[st.Args[1]] = up
-				if up.strategy == "least-conn" {
-					globalStrategy = "least-conn"
+				if up.strategy != "" && globalStrategy == "" {
+					globalStrategy = up.strategy
 				}
 			} else {
 				auditManualSubtree(res, st, "malformed upstream block", "child directive inside malformed upstream block")
@@ -291,8 +295,10 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 				auditManualSubtree(res, st, "malformed HTTP-level ssl_certificate_key directive", "nested directive")
 			}
 		case "index", "ssl_protocols", "ssl_prefer_server_ciphers", "ssl_session_cache", "ssl_session_timeout", "ssl_session_tickets", "ssl_ciphers", "ssl_dhparam",
-			"proxy_http_version", "proxy_buffering", "proxy_request_buffering", "proxy_set_header", "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout":
-			auditCommonDirective(res, st, &httpDefaults, "/", upstreams, nil)
+			"proxy_http_version", "proxy_buffering", "proxy_request_buffering", "proxy_set_header", "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout",
+			"proxy_next_upstream", "proxy_next_upstream_tries", "proxy_next_upstream_timeout",
+			"open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses", "open_file_cache_errors":
+			auditCommonDirective(res, st, &httpDefaults, "/", upstreams, connZones, nil)
 		case "map", "geo", "split_clients":
 			auditManualSubtree(res, st,
 				fmt.Sprintf("%s dynamic variable mapping has no declarative zerven equivalent — review dependent routes manually", st.Args[0]),
@@ -300,7 +306,26 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		case "proxy_cache_path", "fastcgi_cache_path":
 			auditManualSubtree(res, st, "zerven does not implement upstream response disk caching — keep a CDN/cache in front if required", "nested cache directive")
 		case "limit_conn_zone":
-			auditManualSubtree(res, st, "concurrent-connection zone limit has no zerven equivalent (only request-rate token bucket is supported)", "nested directive")
+			if st.Block != nil || len(st.Args) < 3 {
+				auditManualSubtree(res, st, "malformed limit_conn_zone directive", "nested directive")
+				continue
+			}
+			keyExpr := strings.TrimSpace(st.Args[1])
+			zoneName := ""
+			for _, a := range st.Args[2:] {
+				if strings.HasPrefix(a, "zone=") {
+					rest := strings.TrimPrefix(a, "zone=")
+					zoneName, _, _ = strings.Cut(rest, ":")
+				}
+			}
+			if zoneName != "" && (keyExpr == "$binary_remote_addr" || keyExpr == "$remote_addr" || keyExpr == "$server_name") {
+				connZones[zoneName] = keyExpr
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("conn-zone=%q", zoneName),
+					"registered connection-limit zone for limit_conn translation to 'max-conns-per-ip' or 'max-conns'")
+			} else {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+					"custom limit_conn_zone key expression has no zerven equivalent (supported keys: $binary_remote_addr, $remote_addr, $server_name)")
+			}
 		default:
 			auditManualSubtree(res, st,
 				fmt.Sprintf("HTTP-level directive %q outside a 'server { ... }' block is not inherited automatically — move into target server block(s) or review manually", st.Args[0]),
@@ -323,7 +348,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 	var defaultServerItemIndices []int
 
 	for _, sb := range serverBlocks {
-		sv, skipAsHTTPSRedirect, stubACME, stubACMEIdx := auditServerBlock(res, sb, upstreams, httpDefaults)
+		sv, skipAsHTTPSRedirect, stubACME, stubACMEIdx := auditServerBlock(res, sb, upstreams, connZones, httpDefaults)
 		if skipAsHTTPSRedirect {
 			sawPort80RedirectStub = true
 			if stubACME != "" {
@@ -397,6 +422,12 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 	out.Quiet = httpDefaults.Quiet
 	out.LBStrategy = globalStrategy
 	out.ProxyTimeout = httpDefaults.ProxyTimeout
+	for _, sv := range servers {
+		if sv.cfg.Metrics {
+			out.Metrics = true
+			sv.cfg.Metrics = false
+		}
+	}
 	if sawPort80RedirectStub && anyActiveTLSCertPair {
 		out.HTTPRedirectAddr = ":80"
 		if capturedACMEWebroot != "" && !acmeWebrootConflict {
@@ -437,6 +468,12 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		dst.Rewrite = src.Rewrite
 		if src.Burst > dst.Burst {
 			dst.Burst = src.Burst
+		}
+		if src.MaxConns > dst.MaxConns {
+			dst.MaxConns = src.MaxConns
+		}
+		if src.MaxConnsPerIP > dst.MaxConnsPerIP {
+			dst.MaxConnsPerIP = src.MaxConnsPerIP
 		}
 		if src.MaxBodyBytes != nil {
 			dst.MaxBodyBytes = int64Ptr(*src.MaxBodyBytes)
@@ -604,9 +641,13 @@ func auditUpstreamBlock(res *NginxImportResult, parent nginxStmt, stmts []nginxS
 			up.strategy = "least-conn"
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, `lb-strategy="least-conn"`,
 				fmt.Sprintf("upstream %q uses least-conn balancing", poolName))
-		case "ip_hash", "hash", "sticky", "random":
+		case "ip_hash":
+			up.strategy = "ip-hash"
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, `lb-strategy="ip-hash"`,
+				fmt.Sprintf("upstream %q uses IPv4 / IPv6-/64 ip-hash session affinity with healthy ring failover", poolName))
+		case "hash", "sticky", "random":
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-				fmt.Sprintf("upstream %q session-affinity directive %q has no zerven equivalent (supported: round-robin, least-conn)", poolName, st.Args[0]))
+				fmt.Sprintf("upstream %q session-affinity directive %q has no zerven equivalent (supported: round-robin, least-conn, ip-hash)", poolName, st.Args[0]))
 		case "keepalive", "keepalive_requests", "keepalive_timeout":
 			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
 				"zerven pools up to 128 idle keep-alive connections per upstream host automatically")

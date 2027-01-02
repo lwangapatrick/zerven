@@ -145,6 +145,12 @@ func CompileSingleSitePlan(scope string, cfg Config, allowProxyOnly, emitRuntime
 	if cfg.ProxyTimeout < 0 {
 		return nil, nil, fmt.Errorf("%sinvalid proxy-timeout %s (must be >= 0)", scope, cfg.ProxyTimeout)
 	}
+	if cfg.MaxConns < 0 {
+		return nil, nil, fmt.Errorf("%sinvalid max-conns %d (must be >= 0)", scope, cfg.MaxConns)
+	}
+	if cfg.MaxConnsPerIP < 0 {
+		return nil, nil, fmt.Errorf("%sinvalid max-conns-per-ip %d (must be >= 0)", scope, cfg.MaxConnsPerIP)
+	}
 
 	rootless := allowProxyOnly && strings.TrimSpace(cfg.RootDir) == ""
 	if err := CheckRootlessSiteHasRoutes(cfg, rootless); err != nil {
@@ -301,6 +307,9 @@ func CompileServerPlan(cfg Config, emitRuntimeLogs bool) (*ServerPlan, []string,
 		}
 		if siteCfg.Watch {
 			return nil, nil, fmt.Errorf("site %q: 'watch' is a listener-level setting and cannot be configured per site", rawHost)
+		}
+		if siteCfg.EnableMetrics {
+			return nil, nil, fmt.Errorf("site %q: 'metrics' is a listener-level setting and cannot be configured per site", rawHost)
 		}
 		if strings.TrimSpace(siteCfg.HTTPRedirectAddr) != "" {
 			return nil, nil, fmt.Errorf("site %q: 'http-redirect-addr' is a listener-level setting and cannot be configured per site", rawHost)
