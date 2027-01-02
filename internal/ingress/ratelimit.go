@@ -40,10 +40,6 @@ func NormalizeClientBucketKey(rawIP string) string {
 	return ip.Mask(ipv6Slash64Mask).String()
 }
 
-func normalizeRateLimitIPKey(rawIP string) string {
-	return NormalizeClientBucketKey(rawIP)
-}
-
 // FNV1a64String computes a zero-allocation 64-bit FNV-1a hash over s.
 func FNV1a64String(s string) uint64 {
 	const (

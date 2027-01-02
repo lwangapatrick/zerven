@@ -802,7 +802,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 		if assetCache != nil && !cp.HasTrailingSlash() {
 			lower := strings.ToLower(cleanPath)
 			isHTML := strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")
-			if !(isHTML && envBundle != nil) {
+			if !isHTML || envBundle == nil {
 				cc := "public, max-age=3600"
 				if isHTML || strings.HasSuffix(lower, "/version.json") {
 					cc = "no-cache"
