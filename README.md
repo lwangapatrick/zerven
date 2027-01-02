@@ -193,7 +193,7 @@ Startup messages keep their usual text format.
 Run **`zerven init`** inside any Vite, Next.js static export, Astro, Create React App, Angular, or static HTML project directory to generate a starter `Dockerfile`, `.dockerignore`, and `zerven.json`—or copy [examples/Dockerfile.spa](examples/Dockerfile.spa) directly:
 
 ```dockerfile
-FROM ghcr.io/lwangapatrick/zerven:latest AS zerven-bin
+FROM ghcr.io/lwangapatrick/zerven:v2.0.3 AS zerven-bin
 
 FROM node:24-alpine AS build-spa
 WORKDIR /app
@@ -202,7 +202,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 COPY --from=zerven-bin /zerven /usr/local/bin/zerven
-RUN zerven -precompress /app/dist
+RUN zerven -precompress /app/dist && chmod -R a+rX /app/dist
 
 FROM scratch
 COPY --from=zerven-bin /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
@@ -220,17 +220,17 @@ ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8
 
 `zerven`'s primary case is **operational footprint & supply-chain reduction** (`FROM scratch`, `0` OS packages, `0` third-party Go modules). The table below reports **one single-machine reproducible reference run** on Apple M3 Pro / Docker Desktop 29.3.1 generated via [`./benchmarks/shootout.sh --compare-docker`](benchmarks/shootout.sh) (full methodology, caveats, and reproduction commands in **[benchmarks/REFERENCE_RESULTS.md](benchmarks/REFERENCE_RESULTS.md)**):
 
-| Single-Run Reference Comparison (`zerven v1.7.0`, 31 Dec 2026, Apple M3 Pro, macOS Docker Desktop 29.3.1, identical SPA assets) | `zerven v1.7.0` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
+| Single-Run Reference Comparison (`zerven v2.0.3`, 2 Jan 2027, Apple M3 Pro, macOS Docker Desktop 29.3.1, identical SPA assets) | `zerven v2.0.3` (`FROM scratch`) | `nginx:alpine` (`1.31.11`) | `caddy:alpine` (`v2.11.9`) |
 | :--- | :--- | :--- | :--- |
-| **Container image size (including built SPA)** | **`8.55 MB`** | `65.82 MB` (`7.7×`) | `60.23 MB` (`7.0×`) |
+| **Container image size (including built SPA)** | **`8.80 MB`** | `65.82 MB` (`7.5×`) | `60.23 MB` (`6.8×`) |
 | **OS packages / shell / third-party dependencies** | **`0` OS pkgs · `0` `go.mod` deps** | Alpine + `/bin/sh` + C libs | Alpine + `/bin/sh` + Go deps |
-| **Container cold-start to first `200 OK`** | **`187 ms`** (`50 ms` native binary) | `239 ms` | `374 ms` |
-| **Idle container memory (`docker stats`)** | **`5.29 MiB`** | `10.73 MiB` | `15.15 MiB` |
-| **Post-load container memory** | `23.93 MiB` | **`11.21 MiB`** | `37.71 MiB` |
-| **Small HTML (`/index.html`, `ab -n 20000 -c 64 -k`)** | `29,361 req/s` (`p50=2ms`, `p99=7ms`) | **`40,385 req/s`** (`p50=1ms`, `p99=6ms`) | `32,927 req/s` (`p50=2ms`, `p99=5ms`) |
-| **Pre-compressed JS (`.gz` sidecar, `324 B`)** | `28,603 req/s` (`p50=2ms`, `p99=6ms`) | **`40,336 req/s`** (`p50=1ms`, `p99=4ms`) | `32,884 req/s` (`p50=2ms`, `p99=6ms`) |
+| **Container cold-start to first `200 OK`** | **`246 ms`** (`40 ms` native binary) | `293 ms` | `380 ms` |
+| **Idle container memory (`docker stats`)** | **`5.27 MiB`** | `14.99 MiB` | `16.61 MiB` |
+| **Post-load container memory** | `19.56 MiB` | **`16.10 MiB`** | `42.76 MiB` |
+| **Small HTML (`/index.html`, `ab -n 20000 -c 64 -k`)** | `25,762 req/s` (`p50=2ms`, `p99=8ms`) | **`43,575 req/s`** (`p50=1ms`, `p99=4ms`) | `29,509 req/s` (`p50=2ms`, `p99=7ms`) |
+| **Pre-compressed JS (`.gz` sidecar, `324 B`)** | `25,070 req/s` (`p50=2ms`, `p99=9ms`) | **`47,910 req/s`** (`p50=1ms`, `p99=4ms`) | `29,739 req/s` (`p50=2ms`, `p99=6ms`) |
 
-*(Note: Multi-worker C `nginx` wins raw synthetic single-file `req/s` and post-load RSS; `zerven` trades peak synthetic throughput — while keeping `p50 = 2ms` — for a `7.7×` smaller `FROM scratch` image, `2×` lower idle RAM, zero shell/`envsubst`, and SPA-native chunk `404` + runtime env injection.)*
+*(Note: Multi-worker C `nginx` wins raw synthetic single-file `req/s` and post-load RSS; `zerven` trades peak synthetic throughput — while keeping `p50 = 2ms` and zero-copy `sendfile` — for a `7.5×` smaller `FROM scratch` image, `2.8×` lower idle RAM, `os.OpenRoot` inode confinement, zero shell/`envsubst`, and SPA-native chunk `404` + runtime env injection.)*
 
 Every official `ghcr.io/lwangapatrick/zerven` multi-arch `FROM scratch` release image carries a cryptographic **SLSA Build Provenance Attestation** verifiable with the GitHub CLI:
 
