@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -14,50 +15,136 @@ const (
 	DefaultWriteIdleTimeout = 60 * time.Second
 	// DefaultReadIdleTimeout is the per-read sliding socket deadline for proxied request bodies.
 	DefaultReadIdleTimeout = 30 * time.Second
+
+	maxDeadlineRefreshCoalesce = 250 * time.Millisecond
+	prodSendfileSliceBytes     = 1 << 20  // 1 MiB zero-copy sendfile slice for >= 2s timeouts
+	shortSendfileSliceBytes    = 64 << 10 // 64 KiB zero-copy sendfile slice for sub-2s timeouts
 )
 
-// SlidingWriteDeadlineWriter refreshes a socket write deadline immediately before each
-// response write rather than clearing the socket write deadline to infinity.
-// Quiet SSE streams can remain idle between events indefinitely without timing out,
-// while stalled zero-window TCP clients fail cleanly within `timeout` instead of leaking goroutines.
-type SlidingWriteDeadlineWriter struct {
-	http.ResponseWriter
-	rc      *http.ResponseController
-	timeout time.Duration
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
 }
 
-// NewSlidingWriteDeadlineWriter wraps w so every write refreshes the socket write deadline by timeout.
+func deadlineRefreshStep(timeout time.Duration) time.Duration {
+	step := timeout / 4
+	if step > maxDeadlineRefreshCoalesce {
+		return maxDeadlineRefreshCoalesce
+	}
+	return step
+}
+
+// SlidingWriteDeadlineWriter refreshes a socket write deadline as response bytes make
+// progress rather than clearing the socket write deadline to infinity, while implementing
+// io.ReaderFrom so static assets and precompressed sidecars retain kernel zero-copy sendfile(2).
+type SlidingWriteDeadlineWriter struct {
+	http.ResponseWriter
+	rc          *http.ResponseController
+	timeout     time.Duration
+	refreshStep time.Duration
+	nextRefresh time.Time
+}
+
+// NewSlidingWriteDeadlineWriter wraps w so response progress refreshes the socket write deadline by timeout.
 func NewSlidingWriteDeadlineWriter(w http.ResponseWriter, timeout time.Duration) http.ResponseWriter {
 	if timeout <= 0 {
 		return w
 	}
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+	now := time.Now()
+	_ = rc.SetWriteDeadline(now.Add(timeout))
+	step := deadlineRefreshStep(timeout)
 	return &SlidingWriteDeadlineWriter{
 		ResponseWriter: w,
 		rc:             rc,
 		timeout:        timeout,
+		refreshStep:    step,
+		nextRefresh:    now.Add(step),
 	}
 }
 
-func (sw *SlidingWriteDeadlineWriter) WriteHeader(code int) {
-	if sw.rc != nil && sw.timeout > 0 {
-		_ = sw.rc.SetWriteDeadline(time.Now().Add(sw.timeout))
+func (sw *SlidingWriteDeadlineWriter) maybeRefresh() {
+	if sw.rc == nil || sw.timeout <= 0 {
+		return
 	}
+	now := time.Now()
+	if sw.refreshStep > 0 && now.Before(sw.nextRefresh) {
+		return
+	}
+	_ = sw.rc.SetWriteDeadline(now.Add(sw.timeout))
+	sw.nextRefresh = now.Add(sw.refreshStep)
+}
+
+func (sw *SlidingWriteDeadlineWriter) sliceBytes() int64 {
+	if sw.timeout > 0 && sw.timeout < 2*time.Second {
+		return shortSendfileSliceBytes
+	}
+	return prodSendfileSliceBytes
+}
+
+func (sw *SlidingWriteDeadlineWriter) WriteHeader(code int) {
+	sw.maybeRefresh()
 	sw.ResponseWriter.WriteHeader(code)
 }
 
 func (sw *SlidingWriteDeadlineWriter) Write(b []byte) (int, error) {
-	if sw.rc != nil && sw.timeout > 0 {
-		_ = sw.rc.SetWriteDeadline(time.Now().Add(sw.timeout))
-	}
+	sw.maybeRefresh()
 	return sw.ResponseWriter.Write(b)
 }
 
-func (sw *SlidingWriteDeadlineWriter) Flush() {
-	if sw.rc != nil && sw.timeout > 0 {
-		_ = sw.rc.SetWriteDeadline(time.Now().Add(sw.timeout))
+type swWriterOnly struct {
+	io.Writer
+}
+
+// ReadFrom preserves zero-copy sendfile(2) on the underlying http.ResponseWriter while
+// slicing large transfers so each slice refreshes the sliding socket write deadline.
+func (sw *SlidingWriteDeadlineWriter) ReadFrom(src io.Reader) (int64, error) {
+	if rf, ok := sw.ResponseWriter.(io.ReaderFrom); ok {
+		step := sw.sliceBytes()
+		if lr, isLR := src.(*io.LimitedReader); isLR {
+			if lr.N <= step {
+				sw.maybeRefresh()
+				return rf.ReadFrom(lr)
+			}
+			var total int64
+			for lr.N > 0 {
+				sw.maybeRefresh()
+				want := lr.N
+				if want > step {
+					want = step
+				}
+				chunkLR := io.LimitedReader{R: lr.R, N: want}
+				n, err := rf.ReadFrom(&chunkLR)
+				lr.N -= n
+				total += n
+				if err != nil || n == 0 {
+					return total, err
+				}
+			}
+			return total, nil
+		}
+
+		var total int64
+		for {
+			sw.maybeRefresh()
+			chunkLR := io.LimitedReader{R: src, N: step}
+			n, err := rf.ReadFrom(&chunkLR)
+			total += n
+			if err != nil || n < step {
+				return total, err
+			}
+		}
 	}
+
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(swWriterOnly{sw}, src, *bufPtr)
+}
+
+func (sw *SlidingWriteDeadlineWriter) Flush() {
+	sw.maybeRefresh()
 	if f, ok := sw.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -83,23 +170,29 @@ type SlidingReadDeadlineBody struct {
 	RC           *http.ResponseController
 	Timeout      time.Duration
 	WriteTimeout time.Duration
+	nextRefresh  time.Time
+}
+
+func (sr *SlidingReadDeadlineBody) maybeRefresh(force bool) {
+	if sr.RC == nil || sr.Timeout <= 0 {
+		return
+	}
+	now := time.Now()
+	if !force && !sr.nextRefresh.IsZero() && now.Before(sr.nextRefresh) {
+		return
+	}
+	_ = sr.RC.SetReadDeadline(now.Add(sr.Timeout))
+	if sr.WriteTimeout > 0 {
+		_ = sr.RC.SetWriteDeadline(now.Add(sr.WriteTimeout))
+	}
+	sr.nextRefresh = now.Add(deadlineRefreshStep(sr.Timeout))
 }
 
 func (sr *SlidingReadDeadlineBody) Read(p []byte) (int, error) {
-	if sr.RC != nil && sr.Timeout > 0 {
-		now := time.Now()
-		_ = sr.RC.SetReadDeadline(now.Add(sr.Timeout))
-		if sr.WriteTimeout > 0 {
-			_ = sr.RC.SetWriteDeadline(now.Add(sr.WriteTimeout))
-		}
-	}
+	sr.maybeRefresh(sr.nextRefresh.IsZero())
 	n, err := sr.ReadCloser.Read(p)
-	if n > 0 && sr.RC != nil && sr.Timeout > 0 {
-		now := time.Now()
-		_ = sr.RC.SetReadDeadline(now.Add(sr.Timeout))
-		if sr.WriteTimeout > 0 {
-			_ = sr.RC.SetWriteDeadline(now.Add(sr.WriteTimeout))
-		}
+	if n > 0 {
+		sr.maybeRefresh(false)
 	}
 	return n, err
 }
