@@ -140,11 +140,12 @@ func (fw *FileWatcher) Close() {
 	})
 }
 
-func (fw *FileWatcher) ServeSSE(w http.ResponseWriter, r *http.Request, enableCORS bool) {
+// ServeSSEWithPolicy streams SSE live-reload notifications applying policy.
+func (fw *FileWatcher) ServeSSEWithPolicy(w http.ResponseWriter, r *http.Request, policy *httpx.HeaderPolicy) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
-	httpx.SetSecurityHeaders(w.Header(), r, enableCORS)
+	policy.Effective().Apply(w.Header(), r, LiveReloadEndpoint, false)
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
@@ -176,6 +177,10 @@ func (fw *FileWatcher) ServeSSE(w http.ResponseWriter, r *http.Request, enableCO
 			}
 		}
 	}
+}
+
+func (fw *FileWatcher) ServeSSE(w http.ResponseWriter, r *http.Request, enableCORS bool) {
+	fw.ServeSSEWithPolicy(w, r, &httpx.HeaderPolicy{EnableCORS: enableCORS})
 }
 
 // InjectReloadScript inserts the live-reload SSE listener right before `</body>` (or `</head>`).

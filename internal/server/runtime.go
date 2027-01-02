@@ -21,6 +21,7 @@ import (
 
 var (
 	rootIndexCanonicalPath = ingress.CleanPath("/index.html")
+	root404CanonicalPath   = ingress.CleanPath("/404.html")
 	apiRoutePrefix         = ingress.MustRoutePrefix("/api")
 )
 
@@ -145,6 +146,7 @@ func makeIdentityResolver(trustProxy bool, trustedNets []*net.IPNet) httpx.Ident
 
 func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) {
 	cfg := plan.Cfg
+	topPolicy := plan.HeaderPolicy.Effective()
 	exact := make(map[string]*ServerRuntime, len(plan.Sites))
 	wildcards := make(map[string]*ServerRuntime)
 	var children []*ServerRuntime
@@ -183,17 +185,18 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 	unmatchedHandler := httpx.WrapAccessLogger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cp, err := ingress.ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
 		if err != nil {
-			httpx.SetSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+			topPolicy.Apply(w.Header(), r, "/", false)
 			w.Header().Set("Cache-Control", "no-store")
 			httpx.SetNote(w, "400-bad-path")
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && cp.Clean() == "/healthz" {
-			httpx.WriteHealthzOK(w, r, cfg.EnableCORS)
+			httpx.WriteHealthzOKWithPolicy(w, r, topPolicy)
 			return
 		}
-		httpx.SetSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+		folded := ingress.FoldPathForScopeMatch(cp.Clean())
+		topPolicy.Apply(w.Header(), r, folded, false)
 		w.Header().Set("Cache-Control", "no-store")
 		httpx.SetNote(w, "421-unconfigured-host")
 		http.Error(w, "421 misdirected request (unconfigured host)", http.StatusMisdirectedRequest)
@@ -228,6 +231,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 	cfg := sp.Cfg
 	hasStaticRoot := sp.HasStaticRoot
 	rootReal := sp.RootReal
+	headerPolicy := sp.HeaderPolicy.Effective()
 
 	var staticRoot *os.Root
 	closeStaticRoot := func() {
@@ -244,6 +248,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 	}
 
 	pools, err := proxy.ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy, cfg.ProxyStrip, func(up *proxy.UpstreamPool) {
+		up.HeaderPolicy = headerPolicy
 		up.TrustedNets = sp.TrustedNets
 		up.MaxBodyBytes = cfg.MaxBodyBytes
 		up.MaxBodyBytesUnlimited = cfg.MaxBodyBytesUnlimited
@@ -297,25 +302,75 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		watcher = static.NewFileWatcher(rootReal, cfg.WatchInterval)
 	}
 
-	serveOpts := static.ServeOptions{
-		EnableCORS:             cfg.EnableCORS,
-		EnableCompression:      cfg.EnableCompression,
-		AllowDotfiles:          cfg.AllowDotfiles,
-		StreamWriteIdleTimeout: cfg.StreamWriteIdleTimeout,
-	}
-
-	serveWatchHTML := func(w http.ResponseWriter, r *http.Request, htmlFile *os.File) {
-		rawBytes, readErr := io.ReadAll(htmlFile)
-		if readErr != nil {
-			httpx.WriteNotFound(w, r, cfg.EnableCORS)
-			return
-		}
+	renderWatchHTMLBytes := func(rawBytes []byte) []byte {
 		if inlineEnvScriptTag != "" {
 			rawBytes = static.InjectHeadScript(rawBytes, inlineEnvScriptTag)
 		}
-		rawBytes = static.InjectReloadScript(rawBytes, static.LiveReloadScriptTag)
+		return static.InjectReloadScript(rawBytes, static.LiveReloadScriptTag)
+	}
+
+	writeSiteNotFound := func(w http.ResponseWriter, r *http.Request, foldedPath, clientIP string) {
+		if hasStaticRoot && !cfg.SPAMode {
+			canRead404 := sp.AuthGuard == nil || sp.AuthGuard.AuthorizeIngress(r, root404CanonicalPath, clientIP).Authorized
+			if canRead404 {
+				if cfg.Watch {
+					if errFile, _, _, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, root404CanonicalPath); ok {
+						rawBytes, readErr := io.ReadAll(errFile)
+						_ = errFile.Close()
+						if readErr == nil {
+							rendered := renderWatchHTMLBytes(rawBytes)
+							hdr := w.Header()
+							headerPolicy.Apply(hdr, r, foldedPath, false)
+							hdr.Set("Content-Type", "text/html; charset=utf-8")
+							hdr.Set("Cache-Control", "no-store")
+							hdr.Set("Content-Length", strconv.Itoa(len(rendered)))
+							httpx.SetNote(w, "custom-404")
+							w.WriteHeader(http.StatusNotFound)
+							if r.Method != http.MethodHead {
+								_, _ = w.Write(rendered)
+							}
+							return
+						}
+					}
+				} else if rel404, fi404, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, root404CanonicalPath); ok {
+					errOpts := static.ServeOptions{
+						EnableCORS:             cfg.EnableCORS,
+						HeaderPolicy:           headerPolicy,
+						FoldedPath:             foldedPath,
+						EnableCompression:      cfg.EnableCompression,
+						AllowDotfiles:          cfg.AllowDotfiles,
+						StreamWriteIdleTimeout: cfg.StreamWriteIdleTimeout,
+					}
+					if static.ServeStaticErrorDocument(w, r, staticRoot, rel404, fi404, http.StatusNotFound, "custom-404", errOpts) {
+						return
+					}
+				}
+			}
+		}
+		httpx.WriteNotFoundWithPolicy(w, r, headerPolicy, foldedPath)
+	}
+
+	makeServeOpts := func(foldedPath, clientIP string) static.ServeOptions {
+		return static.ServeOptions{
+			EnableCORS:             cfg.EnableCORS,
+			HeaderPolicy:           headerPolicy,
+			FoldedPath:             foldedPath,
+			NotFoundHandler:        func(w http.ResponseWriter, r *http.Request) { writeSiteNotFound(w, r, foldedPath, clientIP) },
+			EnableCompression:      cfg.EnableCompression,
+			AllowDotfiles:          cfg.AllowDotfiles,
+			StreamWriteIdleTimeout: cfg.StreamWriteIdleTimeout,
+		}
+	}
+
+	serveWatchHTML := func(w http.ResponseWriter, r *http.Request, htmlFile *os.File, foldedPath, clientIP string) {
+		rawBytes, readErr := io.ReadAll(htmlFile)
+		if readErr != nil {
+			writeSiteNotFound(w, r, foldedPath, clientIP)
+			return
+		}
+		rawBytes = renderWatchHTMLBytes(rawBytes)
 		hdr := w.Header()
-		httpx.SetSecurityHeaders(hdr, r, cfg.EnableCORS)
+		headerPolicy.Apply(hdr, r, foldedPath, false)
 		hdr.Set("Content-Type", "text/html; charset=utf-8")
 		hdr.Set("Cache-Control", "no-store")
 		hdr.Set("Content-Length", strconv.Itoa(len(rawBytes)))
@@ -327,12 +382,14 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 	}
 
 	gate := &ingress.IngressGate{
-		EnableCORS:  cfg.EnableCORS,
-		TrustProxy:  cfg.TrustProxy,
-		TrustedNets: sp.TrustedNets,
-		Limiter:     limiter,
-		AuthGuard:   sp.AuthGuard,
-		Rewrites:    sp.Rewrites,
+		EnableCORS:    cfg.EnableCORS,
+		HeaderPolicy:  headerPolicy,
+		ProxyPrefixes: sp.ProxyPrefixes,
+		TrustProxy:    cfg.TrustProxy,
+		TrustedNets:   sp.TrustedNets,
+		Limiter:       limiter,
+		AuthGuard:     sp.AuthGuard,
+		Rewrites:      sp.Rewrites,
 	}
 
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -346,6 +403,11 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 
 		cp := ing.Path
 		cleanPath := cp.Clean()
+		foldedPath := ing.FoldedPath
+		if foldedPath == "" {
+			foldedPath = ingress.FoldPathForScopeMatch(cleanPath)
+		}
+		clientIP := ing.Client.ClientIP
 
 		for _, pool := range pools {
 			if pool.MatchesCanonical(cp) {
@@ -354,55 +416,57 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 			}
 		}
 
-		if cfg.EnableCORS && r.Method == http.MethodOptions {
-			httpx.SetSecurityHeaders(w.Header(), r, true)
-			w.WriteHeader(http.StatusNoContent)
+		if r.Method == http.MethodOptions && headerPolicy.CORSActiveFor(foldedPath) {
+			headerPolicy.WriteCORSPreflight(w, r, foldedPath, false)
 			return
 		}
 
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			httpx.SetSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+			headerPolicy.Apply(w.Header(), r, foldedPath, false)
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
 		if cleanPath == "/healthz" {
-			httpx.WriteHealthzOK(w, r, cfg.EnableCORS)
+			httpx.WriteHealthzOKWithPolicy(w, r, headerPolicy)
 			return
 		}
 
 		if cleanPath == static.LiveReloadEndpoint && watcher != nil {
-			watcher.ServeSSE(w, r, cfg.EnableCORS)
+			watcher.ServeSSEWithPolicy(w, r, headerPolicy)
 			return
 		}
 
 		if cleanPath == "/__env.js" && envJSAsset != nil {
-			envJSAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
+			envJSAsset.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
 			return
 		}
 
 		if (cleanPath == "/" || cleanPath == "/index.html") && envIndexAsset != nil && !cfg.Watch {
-			envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
+			envIndexAsset.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
 			return
 		}
 
 		if (cfg.SPAMode && apiRoutePrefix.Matches(cp)) || !hasStaticRoot {
-			httpx.WriteNotFound(w, r, cfg.EnableCORS)
+			httpx.WriteNotFoundWithPolicy(w, r, headerPolicy, foldedPath)
 			return
 		}
 
 		if !cfg.AllowDotfiles && ingress.IsBlockedDotPath(cp) {
-			httpx.WriteNotFound(w, r, cfg.EnableCORS)
+			writeSiteNotFound(w, r, foldedPath, clientIP)
 			return
 		}
+
+		serveOpts := makeServeOpts(foldedPath, clientIP)
 
 		if ingress.MatchesAnyRoutePrefix(cp, sp.ImmutablePrefixes) {
 			if rel, fi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, cp); ok {
 				static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, "public, max-age=31536000, immutable", serveOpts)
 				return
 			}
-			httpx.WriteNotFound(w, r, cfg.EnableCORS)
+			writeSiteNotFound(w, r, foldedPath, clientIP)
 			return
 		}
 
@@ -412,10 +476,10 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				if cfg.Watch && (strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")) {
 					if f, openedFi, ok := static.OpenSameInodeInRoot(staticRoot, rel, fi); ok && openedFi.Mode().IsRegular() {
 						defer func() { _ = f.Close() }()
-						serveWatchHTML(w, r, f)
+						serveWatchHTML(w, r, f, foldedPath, clientIP)
 						return
 					}
-					httpx.WriteNotFound(w, r, cfg.EnableCORS)
+					writeSiteNotFound(w, r, foldedPath, clientIP)
 					return
 				}
 				cc := "public, max-age=3600"
@@ -435,7 +499,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 					if r.URL.RawQuery != "" {
 						target += "?" + r.URL.RawQuery
 					}
-					httpx.SetSecurityHeaders(w.Header(), r, cfg.EnableCORS)
+					headerPolicy.Apply(w.Header(), r, foldedPath, true)
 					w.Header().Set("Location", target)
 					w.WriteHeader(http.StatusMovedPermanently)
 					return
@@ -444,7 +508,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				if cfg.Watch {
 					if idxFile, _, _, hasIdx := static.OpenRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
 						defer func() { _ = idxFile.Close() }()
-						serveWatchHTML(w, r, idxFile)
+						serveWatchHTML(w, r, idxFile, foldedPath, clientIP)
 						return
 					}
 				} else if idxRel, idxFi, hasIdx := static.StatRegularFileWithinRoot(staticRoot, rootReal, indexCP); hasIdx {
@@ -454,7 +518,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				if cfg.DirListing {
 					if dirFile, openedFi, ok := static.OpenSameInodeInRoot(staticRoot, rel, fi); ok && openedFi.IsDir() {
 						defer func() { _ = dirFile.Close() }()
-						static.RenderDirectoryListing(w, r, dirFile, cp, cfg.EnableCORS, cfg.AllowDotfiles)
+						static.RenderDirectoryListingWithPolicy(w, r, dirFile, cp, headerPolicy, cfg.AllowDotfiles, serveOpts.NotFoundHandler)
 						return
 					}
 				}
@@ -466,13 +530,13 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				if idxFile, _, _, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
 					defer func() { _ = idxFile.Close() }()
 					httpx.SetNote(w, "spa-fallback")
-					serveWatchHTML(w, r, idxFile)
+					serveWatchHTML(w, r, idxFile, foldedPath, clientIP)
 					return
 				}
 			}
 			if envIndexAsset != nil {
 				httpx.SetNote(w, "spa-fallback")
-				envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
+				envIndexAsset.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
 				return
 			}
 			if idxRel, idxFi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
@@ -482,7 +546,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 			}
 		}
 
-		httpx.WriteNotFound(w, r, cfg.EnableCORS)
+		writeSiteNotFound(w, r, foldedPath, clientIP)
 	})
 
 	handler := httpx.WrapAccessLogger(core, cfg.Quiet, cfg.LogFormat, makeIdentityResolver(cfg.TrustProxy, sp.TrustedNets))

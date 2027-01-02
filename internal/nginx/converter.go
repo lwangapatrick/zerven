@@ -21,6 +21,7 @@ type exportedJSONConfig struct {
 	SPA          bool                          `json:"spa,omitempty"`
 	List         bool                          `json:"list,omitempty"`
 	Gzip         *bool                         `json:"gzip,omitempty"`
+	Header       []string                      `json:"header,omitempty"`
 	Quiet        bool                          `json:"quiet,omitempty"`
 	LogFormat    string                        `json:"log-format,omitempty"`
 	Immutable    []string                      `json:"immutable,omitempty"`
@@ -392,6 +393,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 		if src.Gzip != nil {
 			dst.Gzip = src.Gzip
 		}
+		dst.Header = src.Header
 		if src.Quiet {
 			dst.Quiet = true
 		}

@@ -28,8 +28,10 @@ type SitePlan struct {
 	RootReal          string
 	TrustedNets       []*net.IPNet
 	ImmutablePrefixes []ingress.RoutePrefix
+	ProxyPrefixes     []ingress.RoutePrefix
 	Rewrites          []ingress.RewriteRule
 	AuthGuard         *ingress.BasicAuthGuard
+	HeaderPolicy      *httpx.HeaderPolicy
 }
 
 // NamedSitePlan pairs a normalized virtual-host pattern with its compiled SitePlan.
@@ -41,12 +43,13 @@ type NamedSitePlan struct {
 
 // ServerPlan represents a fully validated single-site or multi-vhost server plan.
 type ServerPlan struct {
-	Cfg         Config
-	IsVHost     bool
-	TrustedNets []*net.IPNet
-	Single      *SitePlan
-	Sites       []NamedSitePlan
-	Fallback    *SitePlan
+	Cfg          Config
+	IsVHost      bool
+	TrustedNets  []*net.IPNet
+	HeaderPolicy *httpx.HeaderPolicy
+	Single       *SitePlan
+	Sites        []NamedSitePlan
+	Fallback     *SitePlan
 }
 
 // CheckConflictingTLSFlags rejects combining -https (ephemeral local CA) with -tls-cert/-tls-key.
@@ -144,11 +147,16 @@ func CompileSingleSitePlan(scope string, cfg Config, allowProxyOnly, emitRuntime
 		return nil, nil, fmt.Errorf("%s%w", scope, err)
 	}
 
-	pw, err := proxy.InspectProxySpecsPure(scope, cfg.ProxyRules, cfg.LBStrategy)
+	proxyPrefixes, pw, err := proxy.InspectProxySpecsWithPrefixes(scope, cfg.ProxyRules, cfg.LBStrategy)
 	if err != nil {
 		return nil, nil, err
 	}
 	warnings = append(warnings, pw...)
+
+	headerPolicy, err := ingress.ParseHeaderPolicy(scope, cfg.EnableCORS, cfg.HeaderSpecs)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	authGuard, err := ingress.ParseBasicAuthGuard(cfg.BasicAuthSpecs, emitRuntimeLogs)
 	if err != nil {
@@ -175,8 +183,10 @@ func CompileSingleSitePlan(scope string, cfg Config, allowProxyOnly, emitRuntime
 		RootReal:          rootReal,
 		TrustedNets:       trustedNets,
 		ImmutablePrefixes: immutablePrefixes,
+		ProxyPrefixes:     proxyPrefixes,
 		Rewrites:          rewrites,
 		AuthGuard:         authGuard,
+		HeaderPolicy:      headerPolicy,
 	}, warnings, nil
 }
 
@@ -193,10 +203,11 @@ func CompileServerPlan(cfg Config, emitRuntimeLogs bool) (*ServerPlan, []string,
 			return nil, nil, err
 		}
 		return &ServerPlan{
-			Cfg:         cfg,
-			IsVHost:     false,
-			TrustedNets: sp.TrustedNets,
-			Single:      sp,
+			Cfg:          cfg,
+			IsVHost:      false,
+			TrustedNets:  sp.TrustedNets,
+			HeaderPolicy: sp.HeaderPolicy,
+			Single:       sp,
 		}, warnings, nil
 	}
 
@@ -204,6 +215,10 @@ func CompileServerPlan(cfg Config, emitRuntimeLogs bool) (*ServerPlan, []string,
 		return nil, nil, fmt.Errorf("invalid log format %q (want text or json)", cfg.LogFormat)
 	}
 	trustedNets, err := ingress.ParseTrustedProxyNets(cfg.TrustedProxies)
+	if err != nil {
+		return nil, nil, err
+	}
+	topHeaderPolicy, err := ingress.ParseHeaderPolicy("", cfg.EnableCORS, cfg.HeaderSpecs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -269,11 +284,12 @@ func CompileServerPlan(cfg Config, emitRuntimeLogs bool) (*ServerPlan, []string,
 	}
 
 	return &ServerPlan{
-		Cfg:         cfg,
-		IsVHost:     true,
-		TrustedNets: trustedNets,
-		Sites:       sites,
-		Fallback:    fallback,
+		Cfg:          cfg,
+		IsVHost:      true,
+		TrustedNets:  trustedNets,
+		HeaderPolicy: topHeaderPolicy,
+		Sites:        sites,
+		Fallback:     fallback,
 	}, warnings, nil
 }
 

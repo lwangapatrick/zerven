@@ -27,6 +27,7 @@ type Config struct {
 	AllowDotfiles          bool
 	EnableCompression      bool
 	EnableCORS             bool
+	HeaderSpecs            []string
 	Quiet                  bool
 	LogFormat              string
 	ImmutablePrefixes      []string
