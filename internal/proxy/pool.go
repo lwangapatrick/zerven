@@ -130,6 +130,10 @@ type responseStartedTracker struct {
 }
 
 func (rst *responseStartedTracker) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		rst.ResponseWriter.WriteHeader(code)
+		return
+	}
 	rst.started = true
 	rst.ResponseWriter.WriteHeader(code)
 }
@@ -517,9 +521,24 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 					"X-Client-IP",
 					"X-Cluster-Client-IP",
 					"X-Forwarded-For",
+					"X-Forwarded-Host",
+					"X-Forwarded-Proto",
+					"X-Forwarded-Port",
+					"X-Forwarded-Prefix",
+					"X-Forwarded-Server",
+					"X-Forwarded-User",
+					"X-Authenticated-User",
+					"Remote-User",
 					"X-Real-IP",
 				} {
 					outReq.Header.Del(hdr)
+				}
+				// Strip underscore-named headers (matching NGINX 'underscores_in_headers off;') so CGI/WSGI/ASGI
+				// backends that fold '_' to '-' cannot be spoofed via X_Forwarded_For or Content_Length.
+				for hdrKey := range outReq.Header {
+					if strings.ContainsRune(hdrKey, '_') {
+						delete(outReq.Header, hdrKey)
+					}
 				}
 				if consumedAuth {
 					outReq.Header.Del("Authorization")
@@ -582,11 +601,13 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 
 			var clientID ingress.ClientIdentity
 			foldedPath := "/"
+			var reqID string
 			var inReq *http.Request
 			if resp.Request != nil {
 				inReq = resp.Request
 				if ing, ok := resp.Request.Context().Value(ingressContextKey{}).(*ingress.IngressRequest); ok && ing != nil {
 					clientID = ing.Client
+					reqID = ing.RequestID
 					if ing.FoldedPath != "" {
 						foldedPath = ing.FoldedPath
 					} else {
@@ -599,6 +620,12 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 					clientID = ingress.ResolveClientIdentity(resp.Request, pool.TrustProxy, pool.TrustedNets)
 					foldedPath = ingress.FoldPathForScopeMatch(resp.Request.URL.Path)
 				}
+				if reqID == "" {
+					reqID = resp.Request.Header.Get("X-Request-Id")
+				}
+			}
+			if reqID != "" {
+				resp.Header.Set("X-Request-Id", reqID)
 			}
 			if locs := resp.Header.Values("Location"); len(locs) > 0 {
 				resp.Header.Del("Location")
@@ -917,16 +944,14 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		return
 	}
 	if r.Body != nil && r.Body != http.NoBody {
-		if !upgrade {
-			readIdle := p.effectiveReadIdleTimeout()
-			writeIdle := p.effectiveWriteIdleTimeout()
-			_ = rc.SetReadDeadline(time.Now().Add(readIdle))
-			r.Body = &httpx.SlidingReadDeadlineBody{
-				ReadCloser:   r.Body,
-				RC:           rc,
-				Timeout:      readIdle,
-				WriteTimeout: writeIdle,
-			}
+		readIdle := p.effectiveReadIdleTimeout()
+		writeIdle := p.effectiveWriteIdleTimeout()
+		_ = rc.SetReadDeadline(time.Now().Add(readIdle))
+		r.Body = &httpx.SlidingReadDeadlineBody{
+			ReadCloser:   r.Body,
+			RC:           rc,
+			Timeout:      readIdle,
+			WriteTimeout: writeIdle,
 		}
 		if bodyCap > 0 {
 			r.Body = http.MaxBytesReader(w, r.Body, bodyCap)
@@ -934,18 +959,12 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 		r.Body = &clientBodyErrorTracker{ReadCloser: r.Body, failed: &clientBodyFailed}
 	}
 
-	outW := w
-	if upgrade {
-		_ = rc.SetWriteDeadline(time.Time{})
-		_ = rc.SetReadDeadline(time.Time{})
-	} else {
-		writeIdle := p.effectiveWriteIdleTimeout()
-		initialWait := p.effectiveResponseHeaderTimeout() + 5*time.Second
-		if initialWait < writeIdle {
-			initialWait = writeIdle
-		}
-		outW = httpx.NewSlidingWriteDeadlineWriterWithInitial(w, initialWait, writeIdle)
+	writeIdle := p.effectiveWriteIdleTimeout()
+	initialWait := p.effectiveResponseHeaderTimeout() + 5*time.Second
+	if initialWait < writeIdle {
+		initialWait = writeIdle
 	}
+	outW := httpx.NewSlidingWriteDeadlineWriterWithInitial(w, initialWait, writeIdle)
 
 	baseCtx := context.WithValue(r.Context(), ingressContextKey{}, ing)
 	baseCtx = context.WithValue(baseCtx, clientBodyErrKey{}, &clientBodyFailed)
@@ -983,43 +1002,57 @@ func (p *UpstreamPool) ServeIngress(w http.ResponseWriter, ing *ingress.IngressR
 
 		excluded[node] = true
 		node.requestsTotal.Add(1)
-		node.inflight.Add(1)
 
 		if idempotent && attempt+1 < maxAttempts {
-			dialFailed := false
-			rst := &responseStartedTracker{ResponseWriter: outW}
-			attemptW := http.ResponseWriter(rst)
-			var gzW *proxyGzipResponseWriter
-			if useProxyGzip {
-				gzW = &proxyGzipResponseWriter{ResponseWriter: rst}
-				attemptW = gzW
-			}
-			ctx := context.WithValue(baseCtx, retrySignalKey{}, &dialFailed)
-			reqAttempt := r.Clone(ctx)
-			node.proxy.ServeHTTP(attemptW, reqAttempt)
-			node.inflight.Add(-1)
-			if dialFailed && !rst.started {
+			retryNext := func() bool {
+				node.inflight.Add(1)
+				defer node.inflight.Add(-1)
+
+				dialFailed := false
+				rst := &responseStartedTracker{ResponseWriter: outW}
+				attemptW := http.ResponseWriter(rst)
+				var gzW *proxyGzipResponseWriter
+				if useProxyGzip {
+					gzW = &proxyGzipResponseWriter{ResponseWriter: rst}
+					attemptW = gzW
+				}
+				defer func() {
+					if gzW != nil && (!dialFailed || rst.started) {
+						gzW.Close()
+					}
+				}()
+
+				ctx := context.WithValue(baseCtx, retrySignalKey{}, &dialFailed)
+				reqAttempt := r.Clone(ctx)
+				node.proxy.ServeHTTP(attemptW, reqAttempt)
+				if dialFailed && !rst.started {
+					return true
+				}
+				httpx.SetNote(w, "lb->"+node.label)
+				return false
+			}()
+			if retryNext {
 				continue
 			}
-			if gzW != nil {
-				gzW.Close()
-			}
-			httpx.SetNote(w, "lb->"+node.label)
 			return
 		}
 
-		attemptW := outW
-		var gzW *proxyGzipResponseWriter
-		if useProxyGzip {
-			gzW = &proxyGzipResponseWriter{ResponseWriter: outW}
-			attemptW = gzW
-		}
-		httpx.SetNote(w, "lb->"+node.label)
-		node.proxy.ServeHTTP(attemptW, r.Clone(baseCtx))
-		if gzW != nil {
-			gzW.Close()
-		}
-		node.inflight.Add(-1)
+		func() {
+			node.inflight.Add(1)
+			defer node.inflight.Add(-1)
+
+			attemptW := outW
+			var gzW *proxyGzipResponseWriter
+			if useProxyGzip {
+				gzW = &proxyGzipResponseWriter{ResponseWriter: outW}
+				attemptW = gzW
+			}
+			if gzW != nil {
+				defer gzW.Close()
+			}
+			httpx.SetNote(w, "lb->"+node.label)
+			node.proxy.ServeHTTP(attemptW, r.Clone(baseCtx))
+		}()
 		return
 	}
 

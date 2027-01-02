@@ -3,6 +3,8 @@ package static
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -89,6 +91,7 @@ type PrecompressStats struct {
 }
 
 const batchNodeZlibHelper = `
+const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const { promisify } = require("node:util");
@@ -99,11 +102,20 @@ const zstdAsync = typeof zlib.zstdCompress === "function" ? promisify(zlib.zstdC
 
 async function writeAtomic(dst, rawLen, st, buf) {
   if (!buf || buf.length >= rawLen) return false;
-  const tmp = dst + ".tmp";
-  await fs.writeFile(tmp, buf, { mode: 0o644 });
-  await fs.chmod(tmp, 0o644);
-  await fs.utimes(tmp, st.atime, st.mtime);
-  await fs.rename(tmp, dst);
+  try {
+    const existing = await fs.lstat(dst);
+    if (existing.isSymbolicLink()) return false;
+  } catch (_) {}
+  const tmp = dst + ".tmp." + crypto.randomBytes(8).toString("hex");
+  await fs.writeFile(tmp, buf, { mode: 0o644, flag: "wx" });
+  try {
+    await fs.chmod(tmp, 0o644);
+    await fs.utimes(tmp, st.atime, st.mtime);
+    await fs.rename(tmp, dst);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
   return true;
 }
 
@@ -180,8 +192,14 @@ func PrecompressTree(rootDir string) (PrecompressStats, error) {
 		stats.RawBytes += int64(len(rawBytes))
 		eligiblePaths = append(eligiblePaths, p)
 
-		tmpGz := p + ".gz.tmp"
-		outFile, err := os.OpenFile(tmpGz, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		finalGz := p + ".gz"
+		if existingFi, lErr := os.Lstat(finalGz); lErr == nil && existingFi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s during precompress", finalGz)
+		}
+		var randBuf [8]byte
+		_, _ = rand.Read(randBuf[:])
+		tmpGz := p + ".gz.tmp." + hex.EncodeToString(randBuf[:])
+		outFile, err := os.OpenFile(tmpGz, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err != nil {
 			return err
 		}
@@ -199,8 +217,7 @@ func PrecompressTree(rootDir string) (PrecompressStats, error) {
 			_ = os.Remove(tmpGz)
 			return fmt.Errorf("gzip sidecar write error on %s", p)
 		}
-		if gzStat, statErr := os.Stat(tmpGz); statErr == nil && gzStat.Size() < fi.Size() {
-			finalGz := p + ".gz"
+		if gzStat, statErr := os.Lstat(tmpGz); statErr == nil && gzStat.Mode().IsRegular() && gzStat.Size() < fi.Size() {
 			if err := os.Rename(tmpGz, finalGz); err != nil {
 				_ = os.Remove(tmpGz)
 				return err

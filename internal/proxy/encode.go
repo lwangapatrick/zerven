@@ -90,6 +90,10 @@ func (pw *proxyGzipResponseWriter) startGzip() {
 }
 
 func (pw *proxyGzipResponseWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		pw.ResponseWriter.WriteHeader(code)
+		return
+	}
 	if pw.headerSeen {
 		return
 	}

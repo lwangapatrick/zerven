@@ -277,6 +277,13 @@ func RenderDirectoryListing(w http.ResponseWriter, r *http.Request, dirFile *os.
 	RenderDirectoryListingWithPolicy(w, r, dirFile, cp, &httpx.HeaderPolicy{EnableCORS: enableCORS}, allowDotfiles, nil)
 }
 
+// isSidecarFreshForRaw reports whether a precompressed sidecar's modification time is
+// at least as recent as the source file (allowing <1ms rounding from Node fs.utimes),
+// so rewriting a source file without re-running -precompress never serves stale compressed bytes.
+func isSidecarFreshForRaw(scMod, rawMod time.Time) bool {
+	return !scMod.Before(rawMod.Truncate(time.Millisecond))
+}
+
 // negotiateRepresentation selects the winning encoding representation (`sidecar`, `live-gzip`, or `identity`)
 // before conditional headers are evaluated so every distinct byte representation emits its own RFC 9110 validator.
 func negotiateRepresentation(r *http.Request, staticRoot *os.Root, relPath string, fi fs.FileInfo, compressible bool) (
@@ -297,7 +304,7 @@ func negotiateRepresentation(r *http.Request, staticRoot *os.Root, relPath strin
 			}
 			if !hasSidecar && staticRoot != nil {
 				candRel := relPath + cand.Ext
-				if lfi, err := staticRoot.Lstat(candRel); err == nil && lfi.Mode().IsRegular() {
+				if lfi, err := staticRoot.Lstat(candRel); err == nil && lfi.Mode().IsRegular() && isSidecarFreshForRaw(lfi.ModTime(), fi.ModTime()) {
 					hasSidecar = true
 					scCand = cand
 					scRel = candRel

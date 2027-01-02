@@ -1,11 +1,10 @@
 package ingress
 
 import (
-	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -40,34 +39,11 @@ const (
 )
 
 func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
-	prf := hmac.New(sha256.New, password)
-	hashLen := prf.Size()
-	numBlocks := (keyLen + hashLen - 1) / hashLen
-
-	var blockBuf [4]byte
-	dk := make([]byte, 0, numBlocks*hashLen)
-	u := make([]byte, hashLen)
-	t := make([]byte, hashLen)
-
-	for block := 1; block <= numBlocks; block++ {
-		prf.Reset()
-		_, _ = prf.Write(salt)
-		binary.BigEndian.PutUint32(blockBuf[:], uint32(block))
-		_, _ = prf.Write(blockBuf[:])
-		u = prf.Sum(u[:0])
-		copy(t, u)
-
-		for i := 2; i <= iter; i++ {
-			prf.Reset()
-			_, _ = prf.Write(u)
-			u = prf.Sum(u[:0])
-			for x := 0; x < hashLen; x++ {
-				t[x] ^= u[x]
-			}
-		}
-		dk = append(dk, t...)
+	dk, err := pbkdf2.Key(sha256.New, string(password), salt, iter, keyLen)
+	if err != nil {
+		return make([]byte, keyLen)
 	}
-	return dk[:keyLen]
+	return dk
 }
 
 // HashBasicAuthPassword generates a salted 600,000-iteration PBKDF2-HMAC-SHA256
@@ -162,6 +138,19 @@ type BasicAuthGuard struct {
 // HasLegacySHA256 reports whether any configured credential still uses unsalted `sha256:`.
 func (g *BasicAuthGuard) HasLegacySHA256() bool {
 	return g != nil && g.hasLegacySHA256
+}
+
+// HasScopedPrefix reports whether g declares a scoped rule matching foldedCleanPrefix (e.g. "/index.html").
+func (g *BasicAuthGuard) HasScopedPrefix(foldedCleanPrefix string) bool {
+	if g == nil {
+		return false
+	}
+	for i := range g.scopes {
+		if g.scopes[i].foldedPrefix.Clean() == foldedCleanPrefix {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseBasicAuthGuard parses `"basic-auth"` rules without spawning background goroutines.
@@ -296,13 +285,14 @@ func parseOneBasicCredential(spec string) (basicAuthCredential, error) {
 }
 
 func (g *BasicAuthGuard) clientState(clientIP string, nowNano int64) *authClientState {
-	if clientIP == "" {
-		clientIP = "_"
+	bucketKey := NormalizeClientBucketKey(clientIP)
+	if bucketKey == "" {
+		bucketKey = "_"
 	}
 	g.ipMu.Lock()
 	defer g.ipMu.Unlock()
 
-	if st, ok := g.ipBuckets[clientIP]; ok {
+	if st, ok := g.ipBuckets[bucketKey]; ok {
 		st.mu.Lock()
 		st.lastSeenNano = nowNano
 		st.mu.Unlock()
@@ -343,7 +333,7 @@ func (g *BasicAuthGuard) clientState(clientIP string, nowNano int64) *authClient
 		slotSem:      make(chan struct{}, authPerIPVerifySlots),
 		lastSeenNano: nowNano,
 	}
-	g.ipBuckets[clientIP] = st
+	g.ipBuckets[bucketKey] = st
 	return st
 }
 

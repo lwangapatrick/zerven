@@ -10,15 +10,15 @@
 4. **Built-In HTTP Hardening:**
    - Explicit `ReadHeaderTimeout` (`10s`), `MaxHeaderBytes` (`1 MiB`), and `IdleTimeout` (`120s`).
    - O(1) multi-`Range` header cap (`416 Range Not Satisfiable`) mitigating multi-range CPU-exhaustion DoS attacks.
-   - Real-path confinement via `filepath.EvalSymlinks` blocking path traversal and intermediate symlink directory escapes.
-   - JSON HTML-escaping on runtime environment injection preventing `</script>` XSS breakout.
+   - Kernel-enforced root confinement via Go `*os.Root` (`os.OpenRoot`, using `openat2(RESOLVE_BENEATH)` on Linux) with `os.SameFile` inode verification, blocking path traversal and symlink escapes.
+   - JSON HTML-escaping and sensitive-suffix filtering on runtime environment injection preventing `</script>` XSS breakout and accidental secret exposure.
 
 ## Supported Versions
 
 | Version | Supported |
 | :--- | :--- |
-| `2.0.x` (compiled with latest patched Go toolchain) | Yes |
-| `1.x` | No (upgrade to `2.0.x`) |
+| `2.3.x` (compiled with latest patched Go toolchain) | Yes |
+| `< 2.3` | No (upgrade to `2.3.x`) |
 
 ## Reporting a Vulnerability
 

@@ -39,7 +39,9 @@ type AccessLogEntry struct {
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
-	sr.status = code
+	if code < 100 || code >= 200 || code == http.StatusSwitchingProtocols {
+		sr.status = code
+	}
 	sr.ResponseWriter.WriteHeader(code)
 }
 
