@@ -563,19 +563,19 @@ func (g *BasicAuthGuard) AuthorizeIngress(r *http.Request, cp CanonicalPath, cli
 	return AuthDecision{Authorized: true, MatchedScope: true, User: matchedUser}
 }
 
-func writeBasicAuthChallenge(w http.ResponseWriter, r *http.Request, enableCORS bool) {
-	httpx.SetSecurityHeaders(w.Header(), r, enableCORS)
+func writeBasicAuthChallengeWithPolicy(w http.ResponseWriter, r *http.Request, policy *httpx.HeaderPolicy, foldedPath string) {
+	policy.Effective().Apply(w.Header(), r, foldedPath, false)
 	w.Header().Set("WWW-Authenticate", `Basic realm="zerven", charset="UTF-8"`)
 	w.Header().Set("Cache-Control", "no-store")
 	httpx.SetNote(w, "401-basic-auth")
 	http.Error(w, "401 unauthorized", http.StatusUnauthorized)
 }
 
-func writeBasicAuthRateLimited(w http.ResponseWriter, r *http.Request, enableCORS bool, retryAfter int) {
+func writeBasicAuthRateLimitedWithPolicy(w http.ResponseWriter, r *http.Request, policy *httpx.HeaderPolicy, foldedPath string, retryAfter int) {
 	if retryAfter < 1 {
 		retryAfter = 1
 	}
-	httpx.SetSecurityHeaders(w.Header(), r, enableCORS)
+	policy.Effective().Apply(w.Header(), r, foldedPath, false)
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 	w.Header().Set("Cache-Control", "no-store")
 	httpx.SetNote(w, "429-auth-throttle")

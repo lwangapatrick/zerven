@@ -35,6 +35,7 @@ type BoundServerFlags struct {
 	ProxyFlags   MultiFlag
 	RewriteFlags MultiFlag
 	BasicAuth    MultiFlag
+	HeaderFlags  MultiFlag
 	TrustedProxy MultiFlag
 }
 
@@ -152,6 +153,27 @@ var ServerOptions = []OptionSpec{
 			})
 		},
 		Inherit: func(parent Config, site *Config) { site.EnableCORS = parent.EnableCORS },
+	},
+	{
+		Key:           "header",
+		Usage:         "Custom response header override/suppression (repeatable): '[/prefix/=]Header-Name: [value]'",
+		InheritToSite: true,
+		BindFlag: func(fs *flag.FlagSet, b *BoundServerFlags) {
+			fs.Var(&b.HeaderFlags, "header", "Custom response header override/suppression (repeatable): '[/prefix/=]Header-Name: [value]'")
+		},
+		ApplyFlag: func(b *BoundServerFlags, dst *Config, _ map[string]bool) {
+			dst.HeaderSpecs = b.HeaderFlags
+		},
+		ApplyJSON: func(raw json.RawMessage, explicit bool, dst *Config) error {
+			return decodeNonNull(raw, func(v []string) {
+				if !explicit {
+					dst.HeaderSpecs = v
+				}
+			})
+		},
+		Inherit: func(parent Config, site *Config) {
+			site.HeaderSpecs = append([]string(nil), parent.HeaderSpecs...)
+		},
 	},
 	{
 		Key:           "quiet",

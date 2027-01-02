@@ -50,6 +50,7 @@ type UpstreamPool struct {
 	WriteIdleTimeout      time.Duration
 	ReadIdleTimeout       time.Duration
 	DebugHeaders          bool
+	HeaderPolicy          *httpx.HeaderPolicy
 	TrustProxy            bool
 	TrustedNets           []*net.IPNet
 	MaxBodyBytes          int64
@@ -231,12 +232,14 @@ func (p *UpstreamPool) effectiveReadIdleTimeout() time.Duration {
 	return httpx.DefaultReadIdleTimeout
 }
 
-// InspectProxySpecsPure validates proxy specifications without opening transports or health loops.
-func InspectProxySpecsPure(scope string, specs []string, strategy string) ([]string, error) {
+// InspectProxySpecsWithPrefixes validates proxy specifications without opening transports
+// or health loops, returning the canonicalized RoutePrefixes in declaration order.
+func InspectProxySpecsWithPrefixes(scope string, specs []string, strategy string) ([]ingress.RoutePrefix, []string, error) {
 	st := strings.ToLower(strings.TrimSpace(strategy))
 	if st != "" && st != "round-robin" && st != "least-conn" {
-		return nil, fmt.Errorf("%sunsupported -lb-strategy %q (expected round-robin or least-conn)", scope, strategy)
+		return nil, nil, fmt.Errorf("%sunsupported -lb-strategy %q (expected round-robin or least-conn)", scope, strategy)
 	}
+	var prefixes []ingress.RoutePrefix
 	var warnings []string
 	for _, rawSpec := range specs {
 		spec := strings.TrimSpace(rawSpec)
@@ -248,12 +251,12 @@ func InspectProxySpecsPure(scope string, specs []string, strategy string) ([]str
 		}
 		eq := strings.IndexByte(spec, '=')
 		if eq <= 0 {
-			return nil, fmt.Errorf("%sinvalid -proxy rule %q (expected [strip:]/prefix/=http://host1:port[,http://host2:port])", scope, rawSpec)
+			return nil, nil, fmt.Errorf("%sinvalid -proxy rule %q (expected [strip:]/prefix/=http://host1:port[,http://host2:port])", scope, rawSpec)
 		}
 		prefix := strings.TrimSpace(spec[:eq])
 		rp, pErr := ingress.ParseRoutePrefix(prefix)
 		if pErr != nil {
-			return nil, fmt.Errorf("%sproxy prefix %q: %w", scope, prefix, pErr)
+			return nil, nil, fmt.Errorf("%sproxy prefix %q: %w", scope, prefix, pErr)
 		}
 		targets := strings.Split(spec[eq+1:], ",")
 		count := 0
@@ -264,7 +267,7 @@ func InspectProxySpecsPure(scope string, specs []string, strategy string) ([]str
 			}
 			u, err := url.Parse(rawTarget)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				return nil, fmt.Errorf("%sinvalid proxy upstream %q for prefix %q (expected http:// or https:// host[:port])", scope, rawTarget, rp.Clean())
+				return nil, nil, fmt.Errorf("%sinvalid proxy upstream %q for prefix %q (expected http:// or https:// host[:port])", scope, rawTarget, rp.Clean())
 			}
 			if u.User != nil {
 				warnings = append(warnings, fmt.Sprintf("%sproxy %q upstream %s embeds URL userinfo credentials; prefer upstream service tokens or mTLS", scope, rp.Clean(), FormatRedactedUpstreamLabel(u)))
@@ -275,10 +278,17 @@ func InspectProxySpecsPure(scope string, specs []string, strategy string) ([]str
 			count++
 		}
 		if count == 0 {
-			return nil, fmt.Errorf("%sproxy rule for %q has no upstream URLs", scope, rp.Clean())
+			return nil, nil, fmt.Errorf("%sproxy rule for %q has no upstream URLs", scope, rp.Clean())
 		}
+		prefixes = append(prefixes, rp)
 	}
-	return warnings, nil
+	return prefixes, warnings, nil
+}
+
+// InspectProxySpecsPure validates proxy specifications without opening transports or health loops.
+func InspectProxySpecsPure(scope string, specs []string, strategy string) ([]string, error) {
+	_, warnings, err := InspectProxySpecsWithPrefixes(scope, specs, strategy)
+	return warnings, err
 }
 
 func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders, trustProxy, stripPrefix bool, extraOpts ...func(*UpstreamPool)) (*UpstreamPool, error) {
@@ -396,11 +406,47 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 				}
 			},
 		}
-		if debugHeaders {
-			rp.ModifyResponse = func(resp *http.Response) error {
-				resp.Header.Set("X-Upstream-Backend", node.label)
-				return nil
+		rp.ModifyResponse = func(resp *http.Response) error {
+			var clientID ingress.ClientIdentity
+			foldedPath := "/"
+			var inReq *http.Request
+			if resp.Request != nil {
+				inReq = resp.Request
+				if ing, ok := resp.Request.Context().Value(ingressContextKey{}).(*ingress.IngressRequest); ok && ing != nil {
+					clientID = ing.Client
+					if ing.FoldedPath != "" {
+						foldedPath = ing.FoldedPath
+					} else {
+						foldedPath = ingress.FoldPathForScopeMatch(ing.Path.Clean())
+					}
+					if ing.Raw != nil {
+						inReq = ing.Raw
+					}
+				} else {
+					clientID = ingress.ResolveClientIdentity(resp.Request, pool.TrustProxy, pool.TrustedNets)
+					foldedPath = ingress.FoldPathForScopeMatch(resp.Request.URL.Path)
+				}
 			}
+			if locs := resp.Header.Values("Location"); len(locs) > 0 {
+				resp.Header.Del("Location")
+				for _, loc := range locs {
+					resp.Header.Add("Location", RewriteUpstreamLocation(
+						loc,
+						targetURL,
+						pool.RoutePrefix,
+						stripPrefix,
+						clientID.ForwardedProto,
+						clientID.ForwardedHost,
+					))
+				}
+			}
+			if pool.HeaderPolicy != nil {
+				pool.HeaderPolicy.ApplyProxyResponse(resp.Header, inReq, foldedPath)
+			}
+			if debugHeaders {
+				resp.Header.Set("X-Upstream-Backend", node.label)
+			}
+			return nil
 		}
 		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			var maxBytesErr *http.MaxBytesError
@@ -544,6 +590,7 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Raw:         r,
 		InitialPath: cp,
 		Path:        cp,
+		FoldedPath:  ingress.FoldPathForScopeMatch(cp.Clean()),
 		Client:      ingress.ResolveClientIdentity(r, p.TrustProxy, p.TrustedNets),
 	}
 	p.ServeIngress(w, ing)

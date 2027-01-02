@@ -91,6 +91,8 @@ type InMemoryAsset struct {
 	ContentType string
 	CacheCtrl   string
 	ETag        string
+	GzETag      string
+	ModTime     time.Time
 	LastMod     string
 	Raw         []byte
 	Gz          []byte
@@ -99,13 +101,16 @@ type InMemoryAsset struct {
 func buildInMemoryAsset(raw []byte, contentType, cacheCtrl string) *InMemoryAsset {
 	h := fnv.New64a()
 	_, _ = h.Write(raw)
-	etag := fmt.Sprintf(`W/"mem-%x-%x"`, h.Sum64(), len(raw))
+	sum := h.Sum64()
+	modTime := time.Now().UTC().Truncate(time.Second)
+	etag := fmt.Sprintf(`"mem-%x-%x"`, sum, len(raw))
 
 	asset := &InMemoryAsset{
 		ContentType: contentType,
 		CacheCtrl:   cacheCtrl,
 		ETag:        etag,
-		LastMod:     time.Now().UTC().Format(http.TimeFormat),
+		ModTime:     modTime,
+		LastMod:     modTime.Format(http.TimeFormat),
 		Raw:         raw,
 	}
 
@@ -115,38 +120,45 @@ func buildInMemoryAsset(raw []byte, contentType, cacheCtrl string) *InMemoryAsse
 			_, _ = gw.Write(raw)
 			if gw.Close() == nil && gzBuf.Len() < len(raw) {
 				asset.Gz = gzBuf.Bytes()
+				asset.GzETag = fmt.Sprintf(`"mem-%x-%x-gzip"`, sum, len(asset.Gz))
 			}
 		}
 	}
 	return asset
 }
 
-func (a *InMemoryAsset) ServeHTTP(w http.ResponseWriter, r *http.Request, enableCORS, enableComp bool) {
+// ServeHTTPWithPolicy serves the in-memory asset applying policy and RFC 9110 conditional preconditions.
+func (a *InMemoryAsset) ServeHTTPWithPolicy(w http.ResponseWriter, r *http.Request, policy *httpx.HeaderPolicy, foldedPath string, enableComp bool) {
 	hdr := w.Header()
-	httpx.SetSecurityHeaders(hdr, r, enableCORS)
-	hdr.Set("Content-Type", a.ContentType)
-	hdr.Set("Cache-Control", a.CacheCtrl)
-	if enableComp {
-		hdr.Add("Vary", "Accept-Encoding")
+	allowCacheOverride := a.CacheCtrl != "no-store"
+	if a.CacheCtrl != "" {
+		hdr.Set("Cache-Control", a.CacheCtrl)
 	}
-	hdr.Set("ETag", a.ETag)
-
-	if httpx.ETagMatches(r.Header.Get("If-None-Match"), a.ETag) {
-		httpx.SetNote(w, "304-mem-etag")
-		w.WriteHeader(http.StatusNotModified)
-		return
+	policy.Effective().Apply(hdr, r, foldedPath, allowCacheOverride)
+	if !allowCacheOverride {
+		hdr.Set("Cache-Control", "no-store")
+	}
+	hdr.Set("Content-Type", a.ContentType)
+	if enableComp {
+		httpx.AddVaryToken(hdr, "Accept-Encoding")
 	}
 
 	payload := a.Raw
 	encUsed := ""
+	selectedETag := a.ETag
 	if enableComp && len(a.Gz) > 0 {
 		for _, cand := range AcceptedEncodings(r) {
 			if cand.Name == "gzip" {
 				payload = a.Gz
 				encUsed = "gzip"
+				selectedETag = a.GzETag
 				break
 			}
 		}
+	}
+
+	if httpx.EvaluatePreconditions(w, r, selectedETag, a.ModTime, "304-mem-") {
+		return
 	}
 
 	if encUsed != "" {
@@ -156,11 +168,14 @@ func (a *InMemoryAsset) ServeHTTP(w http.ResponseWriter, r *http.Request, enable
 		httpx.SetNote(w, "mem-raw")
 	}
 	hdr.Set("Content-Length", strconv.Itoa(len(payload)))
-	hdr.Set("Last-Modified", a.LastMod)
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(payload)
 	}
+}
+
+func (a *InMemoryAsset) ServeHTTP(w http.ResponseWriter, r *http.Request, enableCORS, enableComp bool) {
+	a.ServeHTTPWithPolicy(w, r, &httpx.HeaderPolicy{EnableCORS: enableCORS}, "/", enableComp)
 }
 
 // CollectPublicEnv filters `environ` strictly by validated prefixes while excluding

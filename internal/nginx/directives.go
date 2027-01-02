@@ -6,6 +6,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/lwangapatrick/zerven/v2/internal/httpx"
+	"github.com/lwangapatrick/zerven/v2/internal/ingress"
 )
 
 func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string]parsedUpstream, httpDefaults exportedJSONConfig) (sv nginxServerIR, isHTTPSRedirectStub bool) {
@@ -524,6 +527,15 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 				"custom upstream header injection has no zerven.json equivalent — verify if backend requires this header")
 		}
 
+	case "proxy_redirect":
+		if len(st.Args) == 2 && st.Args[1] == "default" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "",
+				"zerven rewrites upstream Location headers matching proxy target URLs automatically")
+			return
+		}
+		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+			"custom or disabled proxy_redirect rule requires manual verification against zerven's default Location rewriting")
+
 	case "proxy_read_timeout", "proxy_send_timeout", "proxy_connect_timeout":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "",
 			"zerven uses 5s dial timeout & 60s sliding per-chunk write deadlines on proxied streams; verify if custom upstream read/write timeout enforcement is required")
@@ -538,13 +550,34 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("immutable=%q", imm), "mapped 1-year immutable asset prefix")
 			return
 		}
+		if name == "add_header" && cfg != nil && (len(st.Args) == 3 || (len(st.Args) == 4 && st.Args[3] == "always")) &&
+			!strings.Contains(st.Args[1], "$") && !strings.Contains(st.Args[2], "$") {
+			canonName, normVal, hErr := httpx.ValidateAndNormalizeHeaderPair(st.Args[1] + ": " + st.Args[2])
+			if hErr == nil && normVal != "" {
+				rule := canonName + ": " + normVal
+				prefixValid := true
+				if locPrefix != "" && locPrefix != "/" {
+					if rp, pErr := ingress.ParseRoutePrefix(locPrefix); pErr == nil {
+						rule = rp.Clean() + "/=" + rule
+					} else {
+						prefixValid = false
+					}
+				}
+				if prefixValid {
+					cfg.Header = appendUniqueStr(cfg.Header, rule)
+					res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, fmt.Sprintf("header=%q", rule),
+						"translated response header rule (verify status-code scope vs NGINX non-'always' add_header inheritance)")
+					return
+				}
+			}
+		}
 		if name == "add_header" && len(st.Args) >= 2 && isBuiltinSecurityHeader(st.Args[1]) {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, st.Args[1],
 				"zerven emits baseline security headers automatically; spot-check exact header value if customized")
 			return
 		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			"custom response header / cache expiry rule has no per-route zerven.json field — review manually")
+			"custom response header / cache expiry rule contains dynamic variables or unsupported header name — review manually")
 
 	case "access_log":
 		if cfg != nil && len(st.Args) >= 2 && st.Args[1] == "off" {
@@ -579,8 +612,13 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 			"could not parse client_max_body_size — configure 'max-body-bytes' manually")
 
 	case "error_page":
+		if len(st.Args) == 3 && st.Args[1] == "404" && st.Args[2] == "/404.html" {
+			res.addItem(st.File, st.Line, st.Args, NginxStatusConvertedWithDiff, "/404.html",
+				"zerven serves /404.html with HTTP 404 automatically in non-SPA static mode (or /index.html in -spa mode)")
+			return
+		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-			"custom error_page template is not configurable (zerven uses '-spa' index.html fallback or standard plain-text 404/502 responses)")
+			"custom error_page template is not configurable (zerven serves /404.html in static mode, /index.html in -spa mode, or plain-text 404/502 responses)")
 
 	case "server_tokens", "charset":
 		res.addItem(st.File, st.Line, st.Args, NginxStatusNotApplicable, "", "handled automatically by zerven defaults")
