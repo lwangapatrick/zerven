@@ -7,18 +7,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const maxRateLimitBuckets = 65536
+const (
+	rateLimitShardCount      = 64
+	rateLimitShardMask       = rateLimitShardCount - 1
+	maxBucketsPerRateShard   = 1024 // 64 * 1024 = 65,536 total tracked client buckets
+	rateShardEvictBatchLimit = 16
+)
 
 var ipv6Slash64Mask = net.CIDRMask(64, 128)
 
-// normalizeRateLimitIPKey keys IPv4 clients by their exact address (including
+// NormalizeClientBucketKey keys IPv4 clients by their exact address (including
 // IPv4-mapped IPv6 spellings such as `::ffff:203.0.113.42`) and IPv6 clients by
 // their `/64` subnet prefix so rotating SLAAC / privacy-extension interface IDs
-// within one `/64` allocation cannot multiply rate-limit quotas or evict buckets.
-func normalizeRateLimitIPKey(rawIP string) string {
+// within one `/64` allocation cannot multiply rate-limit quotas, bypass per-IP
+// concurrency caps, or churn `ip-hash` upstream affinity.
+func NormalizeClientBucketKey(rawIP string) string {
 	s := strings.TrimSpace(rawIP)
 	if s == "" || !strings.Contains(s, ":") {
 		return s
@@ -33,20 +40,39 @@ func normalizeRateLimitIPKey(rawIP string) string {
 	return ip.Mask(ipv6Slash64Mask).String()
 }
 
+// FNV1a64String computes a zero-allocation 64-bit FNV-1a hash over s.
+func FNV1a64String(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
 type ipBucket struct {
 	tokens   float64
 	lastSeen time.Time
 }
 
-// RateLimiter implements a pure-Go per-IP token-bucket rate limiter with a hard
-// state cap (`maxRateLimitBuckets`) and automatic stale-IP eviction.
+type rateLimitShard struct {
+	mu      sync.Mutex
+	buckets map[string]*ipBucket
+}
+
+// RateLimiter implements a pure-Go 64-way sharded per-IP token-bucket rate limiter
+// with bounded per-shard memory (`64 * 1024 = 65,536` buckets) and automatic stale eviction.
 type RateLimiter struct {
 	rate        float64
 	burst       float64
 	trustProxy  bool
 	trustedNets []*net.IPNet
-	mu          sync.Mutex
-	buckets     map[string]*ipBucket
+	rejections  atomic.Uint64
+	shards      [rateLimitShardCount]rateLimitShard
 	stopCh      chan struct{}
 }
 
@@ -65,8 +91,10 @@ func NewRateLimiter(ratePerSec float64, burst int, trustProxy bool, trustedNets 
 		burst:       float64(burst),
 		trustProxy:  trustProxy,
 		trustedNets: trustedNets,
-		buckets:     make(map[string]*ipBucket),
 		stopCh:      make(chan struct{}),
+	}
+	for i := range rl.shards {
+		rl.shards[i].buckets = make(map[string]*ipBucket)
 	}
 	go rl.cleanupLoop()
 	return rl
@@ -83,6 +111,14 @@ func (rl *RateLimiter) Close() {
 	}
 }
 
+// RejectionsTotal returns the monotonic count of requests rejected by this limiter.
+func (rl *RateLimiter) RejectionsTotal() uint64 {
+	if rl == nil {
+		return 0
+	}
+	return rl.rejections.Load()
+}
+
 func (rl *RateLimiter) cleanupLoop() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -91,13 +127,16 @@ func (rl *RateLimiter) cleanupLoop() {
 		case <-rl.stopCh:
 			return
 		case now := <-ticker.C:
-			rl.mu.Lock()
-			for ip, b := range rl.buckets {
-				if now.Sub(b.lastSeen) > 3*time.Minute {
-					delete(rl.buckets, ip)
+			for i := range rl.shards {
+				sh := &rl.shards[i]
+				sh.mu.Lock()
+				for ip, b := range sh.buckets {
+					if now.Sub(b.lastSeen) > 3*time.Minute {
+						delete(sh.buckets, ip)
+					}
 				}
+				sh.mu.Unlock()
 			}
-			rl.mu.Unlock()
 		}
 	}
 }
@@ -112,29 +151,27 @@ func (rl *RateLimiter) Allow(r *http.Request) (bool, int, int) {
 }
 
 // AllowIP consumes 1 token for the canonical caller IP resolved by IngressGate
-// (bucketing IPv6 addresses by their `/64` prefix), returning (allowed, remainingTokens, retryAfterSeconds).
-// Note: one global mutex guards bucket updates and linear stale-bucket eviction at capacity (`65,536`).
+// (bucketing IPv6 addresses by their `/64` prefix), locking only the target's 1/64th shard.
 func (rl *RateLimiter) AllowIP(ip string) (bool, int, int) {
 	if rl == nil {
 		return true, 0, 0
 	}
-	key := normalizeRateLimitIPKey(ip)
+	key := NormalizeClientBucketKey(ip)
 	now := time.Now()
+	sh := &rl.shards[FNV1a64String(key)&rateLimitShardMask]
 
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	b, exists := rl.buckets[key]
+	sh.mu.Lock()
+	b, exists := sh.buckets[key]
 	if !exists {
-		if len(rl.buckets) >= maxRateLimitBuckets {
+		if len(sh.buckets) >= maxBucketsPerRateShard {
 			var oldestKey string
 			var oldestTime time.Time
 			evicted := 0
-			for k, v := range rl.buckets {
+			for k, v := range sh.buckets {
 				if now.Sub(v.lastSeen) > 30*time.Second {
-					delete(rl.buckets, k)
+					delete(sh.buckets, k)
 					evicted++
-					if evicted >= 256 {
+					if evicted >= rateShardEvictBatchLimit {
 						break
 					}
 				} else if oldestKey == "" || v.lastSeen.Before(oldestTime) {
@@ -142,16 +179,18 @@ func (rl *RateLimiter) AllowIP(ip string) (bool, int, int) {
 					oldestTime = v.lastSeen
 				}
 			}
-			if len(rl.buckets) >= maxRateLimitBuckets && oldestKey != "" {
-				delete(rl.buckets, oldestKey)
+			if len(sh.buckets) >= maxBucketsPerRateShard && oldestKey != "" {
+				delete(sh.buckets, oldestKey)
 			}
 		}
 		b = &ipBucket{
 			tokens:   rl.burst - 1,
 			lastSeen: now,
 		}
-		rl.buckets[key] = b
-		return true, int(math.Floor(b.tokens)), 0
+		sh.buckets[key] = b
+		rem := int(math.Floor(b.tokens))
+		sh.mu.Unlock()
+		return true, rem, 0
 	}
 
 	elapsed := now.Sub(b.lastSeen).Seconds()
@@ -162,10 +201,15 @@ func (rl *RateLimiter) AllowIP(ip string) (bool, int, int) {
 
 	if b.tokens >= 1.0 {
 		b.tokens -= 1.0
-		return true, int(math.Floor(b.tokens)), 0
+		rem := int(math.Floor(b.tokens))
+		sh.mu.Unlock()
+		return true, rem, 0
 	}
 
 	needed := 1.0 - b.tokens
+	sh.mu.Unlock()
+
+	rl.rejections.Add(1)
 	retrySecs := int(math.Ceil(needed / rl.rate))
 	if retrySecs < 1 {
 		retrySecs = 1

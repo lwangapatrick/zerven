@@ -19,6 +19,14 @@ type IngressRequest struct {
 	FoldedPath        string
 	Client            ClientIdentity
 	ConsumedBasicAuth bool
+	releaseConn       func()
+}
+
+// Release frees any active stream concurrency slot acquired during IngressGate.Admit.
+func (ir *IngressRequest) Release() {
+	if ir != nil && ir.releaseConn != nil {
+		ir.releaseConn()
+	}
 }
 
 // IngressGate enforces zerven's single front-door admission pipeline.
@@ -29,6 +37,7 @@ type IngressGate struct {
 	TrustProxy    bool
 	TrustedNets   []*net.IPNet
 	Limiter       *RateLimiter
+	ConnLimiter   *ConcurrencyLimiter
 	AuthGuard     *BasicAuthGuard
 	Rewrites      []RewriteRule
 }
@@ -97,6 +106,31 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 			return nil, true
 		}
 	}
+
+	var releaseConn func()
+	if g.ConnLimiter != nil {
+		var denyStatus int
+		var denyNote string
+		releaseConn, denyStatus, denyNote = g.ConnLimiter.Acquire(clientID.ClientIP)
+		if denyStatus != 0 {
+			pol.Apply(w.Header(), r, foldedCP, false)
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			httpx.SetNote(w, denyNote)
+			if denyStatus == http.StatusTooManyRequests {
+				http.Error(w, "429 too many concurrent connections", http.StatusTooManyRequests)
+			} else {
+				http.Error(w, "503 service busy (connection limit reached)", http.StatusServiceUnavailable)
+			}
+			return nil, true
+		}
+	}
+	admitted := false
+	defer func() {
+		if !admitted && releaseConn != nil {
+			releaseConn()
+		}
+	}()
 
 	// Browser CORS preflight OPTIONS requests omit credentials by W3C Fetch spec.
 	// Handle active CORS preflights directly at the edge with 204 No Content (zero body,
@@ -204,6 +238,7 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 	r.URL.Path = cp.WirePath()
 	r.URL.RawPath = ""
 
+	admitted = true
 	return &IngressRequest{
 		Raw:               r,
 		InitialPath:       initialCP,
@@ -211,5 +246,6 @@ func (g *IngressGate) Admit(w http.ResponseWriter, r *http.Request) (ing *Ingres
 		FoldedPath:        foldedCP,
 		Client:            clientID,
 		ConsumedBasicAuth: consumedAuth,
+		releaseConn:       releaseConn,
 	}, false
 }

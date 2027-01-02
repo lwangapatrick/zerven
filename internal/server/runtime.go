@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lwangapatrick/zerven/v2/internal/config"
@@ -23,22 +24,35 @@ import (
 var (
 	rootIndexCanonicalPath = ingress.CleanPath("/index.html")
 	root404CanonicalPath   = ingress.CleanPath("/404.html")
+	root50xCanonicalPath   = ingress.CleanPath("/50x.html")
+	root502CanonicalPath   = ingress.CleanPath("/502.html")
+	root503CanonicalPath   = ingress.CleanPath("/503.html")
+	root504CanonicalPath   = ingress.CleanPath("/504.html")
 	apiRoutePrefix         = ingress.MustRoutePrefix("/api")
 )
+
+type runtimeMetricsContext struct {
+	collector *httpx.MetricsCollector
+	snapshot  func() httpx.RuntimeMetricsSnapshot
+}
 
 // ServerRuntime manages the HTTP handler and background resources for a single site or multi-vhost router.
 type ServerRuntime struct {
 	Handler          http.Handler
+	siteLabel        string
 	topPolicy        *httpx.HeaderPolicy
 	quiet            bool
 	logFormat        string
 	identityResolver httpx.IdentityResolver
 	hostMatcher      func(host string) bool
+	activeInFlight   atomic.Int64
 	drainMu          sync.Mutex
 	draining         bool
 	inflight         int64
 	drainCond        *sync.Cond
 	limiter          *ingress.RateLimiter
+	connLimiter      *ingress.ConcurrencyLimiter
+	assetCache       *static.StaticAssetCache
 	pools            []*proxy.UpstreamPool
 	watcher          *static.FileWatcher
 	staticRoot       *os.Root
@@ -133,17 +147,105 @@ func (sr *ServerRuntime) closeResources() {
 	}
 }
 
+// CollectMetricsSnapshot aggregates live gauges and counters across sr and any child virtual-host runtimes.
+func (sr *ServerRuntime) CollectMetricsSnapshot() httpx.RuntimeMetricsSnapshot {
+	var snap httpx.RuntimeMetricsSnapshot
+	sr.accumulateMetrics(&snap)
+	return snap
+}
+
+func (sr *ServerRuntime) accumulateMetrics(dst *httpx.RuntimeMetricsSnapshot) {
+	if sr == nil || dst == nil {
+		return
+	}
+	dst.RequestsInFlight += sr.activeInFlight.Load()
+	dst.RateLimitRejections += sr.limiter.RejectionsTotal()
+	dst.ConnLimitRejections += sr.connLimiter.RejectionsTotal()
+	hits, misses := sr.assetCache.Stats()
+	dst.StaticCacheHits += hits
+	dst.StaticCacheMisses += misses
+	site := sr.siteLabel
+	if site == "" {
+		site = "default"
+	}
+	for _, p := range sr.pools {
+		for _, bs := range p.MetricsSnapshots() {
+			dst.Upstreams = append(dst.Upstreams, httpx.UpstreamMetricPoint{
+				Site:          site,
+				Prefix:        bs.Prefix,
+				Backend:       bs.Backend,
+				Healthy:       bs.Healthy,
+				InFlight:      bs.InFlight,
+				RequestsTotal: bs.RequestsTotal,
+				FailuresTotal: bs.FailuresTotal,
+			})
+		}
+	}
+	for _, ch := range sr.children {
+		ch.accumulateMetrics(dst)
+	}
+}
+
+func serveMetricsIfAuthorized(w http.ResponseWriter, r *http.Request, policy *httpx.HeaderPolicy, mctx *runtimeMetricsContext, clientIP string, consumedBasicAuth bool) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		policy.Effective().Apply(w.Header(), r, "/metrics", false)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	allowed := consumedBasicAuth || (ingress.IsLoopbackRemoteAddr(r.RemoteAddr) && ingress.IsLoopbackIP(clientIP))
+	if !allowed {
+		policy.Effective().Apply(w.Header(), r, "/metrics", false)
+		w.Header().Set("Cache-Control", "no-store")
+		httpx.SetNote(w, "403-metrics-loopback-only")
+		http.Error(w, "403 forbidden (metrics restricted to loopback or basic-auth)", http.StatusForbidden)
+		return
+	}
+	var snap httpx.RuntimeMetricsSnapshot
+	var col *httpx.MetricsCollector
+	if mctx != nil {
+		col = mctx.collector
+		if mctx.snapshot != nil {
+			snap = mctx.snapshot()
+		}
+	}
+	col.WritePrometheus(w, r, policy, snap)
+}
+
 // NewServerRuntime compiles cfg via config.CompileServerPlan (the exact same compiler used by
 // `zerven validate`) and materializes the live HTTP handler and runtime resources.
 func NewServerRuntime(cfg config.Config) (*ServerRuntime, error) {
+	var mctx *runtimeMetricsContext
+	var rootPtr atomic.Pointer[ServerRuntime]
+	if cfg.EnableMetrics {
+		mctx = &runtimeMetricsContext{
+			collector: httpx.NewMetricsCollector(),
+			snapshot: func() httpx.RuntimeMetricsSnapshot {
+				if rt := rootPtr.Load(); rt != nil {
+					return rt.CollectMetricsSnapshot()
+				}
+				return httpx.RuntimeMetricsSnapshot{}
+			},
+		}
+	}
+	rt, err := newServerRuntimeInternal(cfg, mctx)
+	if err != nil {
+		return nil, err
+	}
+	rootPtr.Store(rt)
+	return rt, nil
+}
+
+func newServerRuntimeInternal(cfg config.Config, mctx *runtimeMetricsContext) (*ServerRuntime, error) {
 	plan, _, err := config.CompileServerPlan(cfg, true)
 	if err != nil {
 		return nil, err
 	}
 	if plan.IsVHost {
-		return buildVHostRuntimeFromPlan(plan)
+		return buildVHostRuntimeFromPlan(plan, mctx)
 	}
-	return buildSiteRuntimeFromPlan(plan.Single)
+	return buildSiteRuntimeFromPlan(plan.Single, "default", plan.Cfg.EnableMetrics, mctx)
 }
 
 // NewHandler constructs a ServerRuntime and returns its top-level http.Handler.
@@ -162,7 +264,7 @@ func makeIdentityResolver(trustProxy bool, trustedNets []*net.IPNet) httpx.Ident
 	}
 }
 
-func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) {
+func buildVHostRuntimeFromPlan(plan *config.ServerPlan, mctx *runtimeMetricsContext) (*ServerRuntime, error) {
 	cfg := plan.Cfg
 	topPolicy := plan.HeaderPolicy.Effective()
 	exact := make(map[string]*ServerRuntime, len(plan.Sites))
@@ -176,7 +278,7 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 	}
 
 	for _, ns := range plan.Sites {
-		rt, err := buildSiteRuntimeFromPlan(ns.Plan)
+		rt, err := buildSiteRuntimeFromPlan(ns.Plan, ns.Pattern, cfg.EnableMetrics, mctx)
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("site %q: %w", ns.RawHost, err)
@@ -191,7 +293,7 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 
 	var fallback *ServerRuntime
 	if plan.Fallback != nil {
-		rt, err := buildSiteRuntimeFromPlan(plan.Fallback)
+		rt, err := buildSiteRuntimeFromPlan(plan.Fallback, "default", cfg.EnableMetrics, mctx)
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("default site: %w", err)
@@ -200,8 +302,12 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 		children = append(children, rt)
 	}
 
+	var col *httpx.MetricsCollector
+	if mctx != nil {
+		col = mctx.collector
+	}
 	idResolver := makeIdentityResolver(cfg.TrustProxy, plan.TrustedNets)
-	unmatchedHandler := httpx.WrapAccessLogger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	unmatchedHandler := httpx.WrapAccessLoggerWithMetrics(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cp, err := ingress.ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
 		if err != nil {
 			topPolicy.Apply(w.Header(), r, "/", false)
@@ -214,12 +320,17 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 			httpx.WriteHealthzOKWithPolicy(w, r, topPolicy)
 			return
 		}
+		if cfg.EnableMetrics && cp.Clean() == "/metrics" {
+			clientID := ingress.ResolveClientIdentity(r, cfg.TrustProxy, plan.TrustedNets)
+			serveMetricsIfAuthorized(w, r, topPolicy, mctx, clientID.ClientIP, false)
+			return
+		}
 		folded := ingress.FoldPathForScopeMatch(cp.Clean())
 		topPolicy.Apply(w.Header(), r, folded, false)
 		w.Header().Set("Cache-Control", "no-store")
 		httpx.SetNote(w, "421-unconfigured-host")
 		http.Error(w, "421 misdirected request (unconfigured host)", http.StatusMisdirectedRequest)
-	}), cfg.Quiet, cfg.LogFormat, idResolver)
+	}), cfg.Quiet, cfg.LogFormat, idResolver, col)
 
 	router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := httpx.NormalizeHostHeader(r.Host)
@@ -266,13 +377,14 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 	}, nil
 }
 
-func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
+func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetrics bool, mctx *runtimeMetricsContext) (*ServerRuntime, error) {
 	cfg := sp.Cfg
 	hasStaticRoot := sp.HasStaticRoot
 	rootReal := sp.RootReal
 	headerPolicy := sp.HeaderPolicy.Effective()
 
 	var staticRoot *os.Root
+	var assetCache *static.StaticAssetCache
 	closeStaticRoot := func() {
 		if staticRoot != nil {
 			_ = staticRoot.Close()
@@ -284,8 +396,12 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open root directory %q: %w", rootReal, err)
 		}
+		if !cfg.Watch {
+			assetCache = static.NewStaticAssetCache(rootReal, 0)
+		}
 	}
 
+	var gatewayErrorFn proxy.GatewayErrorWriter
 	pools, err := proxy.ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders, cfg.TrustProxy, cfg.ProxyStrip, func(up *proxy.UpstreamPool) {
 		up.EnableCompression = cfg.EnableCompression
 		up.HeaderPolicy = headerPolicy
@@ -295,6 +411,9 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		up.ResponseHeaderTimeout = cfg.ProxyTimeout
 		up.WriteIdleTimeout = cfg.StreamWriteIdleTimeout
 		up.ReadIdleTimeout = cfg.StreamReadIdleTimeout
+		up.GatewayError = func(w http.ResponseWriter, r *http.Request, status int, foldedPath, clientIP, note, plainMsg string) bool {
+			return gatewayErrorFn != nil && gatewayErrorFn(w, r, status, foldedPath, clientIP, note, plainMsg)
+		}
 	})
 	if err != nil {
 		closeStaticRoot()
@@ -302,6 +421,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 	}
 
 	limiter := ingress.NewRateLimiter(cfg.RatePerSec, cfg.RateBurst, cfg.TrustProxy, sp.TrustedNets...)
+	connLimiter := ingress.NewConcurrencyLimiter(cfg.MaxConns, cfg.MaxConnsPerIP)
 
 	var envBundle *static.RuntimeEnvBundle
 	var inlineEnvScriptTag string
@@ -347,6 +467,73 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 			rawBytes = static.InjectHeadScript(rawBytes, inlineEnvScriptTag)
 		}
 		return static.InjectReloadScript(rawBytes, static.LiveReloadScriptTag)
+	}
+
+	gatewayErrorCandidates := func(status int) [2]ingress.CanonicalPath {
+		switch status {
+		case http.StatusBadGateway:
+			return [2]ingress.CanonicalPath{root502CanonicalPath, root50xCanonicalPath}
+		case http.StatusServiceUnavailable:
+			return [2]ingress.CanonicalPath{root503CanonicalPath, root50xCanonicalPath}
+		case http.StatusGatewayTimeout:
+			return [2]ingress.CanonicalPath{root504CanonicalPath, root50xCanonicalPath}
+		default:
+			return [2]ingress.CanonicalPath{root50xCanonicalPath, root50xCanonicalPath}
+		}
+	}
+
+	gatewayErrorFn = func(w http.ResponseWriter, r *http.Request, status int, foldedPath, clientIP, _, _ string) bool {
+		if !hasStaticRoot {
+			return false
+		}
+		cands := gatewayErrorCandidates(status)
+		for i, errCP := range cands {
+			if i == 1 && cands[0].Clean() == cands[1].Clean() {
+				break
+			}
+			canRead := sp.AuthGuard == nil || sp.AuthGuard.AuthorizeIngress(r, errCP, clientIP).Authorized
+			if !canRead {
+				continue
+			}
+			if cfg.Watch {
+				if errFile, _, _, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, errCP); ok {
+					rawBytes, readErr := io.ReadAll(errFile)
+					_ = errFile.Close()
+					if readErr == nil {
+						rendered := renderWatchHTMLBytes(rawBytes)
+						hdr := w.Header()
+						headerPolicy.Apply(hdr, r, foldedPath, false)
+						hdr.Set("Content-Type", "text/html; charset=utf-8")
+						hdr.Set("Cache-Control", "no-store")
+						hdr.Set("Content-Length", strconv.Itoa(len(rendered)))
+						httpx.SetNote(w, "custom-50x")
+						w.WriteHeader(status)
+						if r.Method != http.MethodHead {
+							_, _ = w.Write(rendered)
+						}
+						return true
+					}
+				}
+				continue
+			}
+			if rel50x, fi50x, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, errCP); ok {
+				if envBundle != nil && envBundle.ServeHTMLWithinRoot(w, r, staticRoot, rel50x, fi50x, "no-store", status, "custom-50x", headerPolicy, foldedPath, cfg.EnableCompression) {
+					return true
+				}
+				errOpts := static.ServeOptions{
+					EnableCORS:             cfg.EnableCORS,
+					HeaderPolicy:           headerPolicy,
+					FoldedPath:             foldedPath,
+					EnableCompression:      cfg.EnableCompression,
+					AllowDotfiles:          cfg.AllowDotfiles,
+					StreamWriteIdleTimeout: cfg.StreamWriteIdleTimeout,
+				}
+				if static.ServeStaticErrorDocument(w, r, staticRoot, rel50x, fi50x, status, "custom-50x", errOpts) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 
 	writeSiteNotFound := func(w http.ResponseWriter, r *http.Request, foldedPath, clientIP string) {
@@ -432,6 +619,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		TrustProxy:    cfg.TrustProxy,
 		TrustedNets:   sp.TrustedNets,
 		Limiter:       limiter,
+		ConnLimiter:   connLimiter,
 		AuthGuard:     sp.AuthGuard,
 		Rewrites:      sp.Rewrites,
 	}
@@ -473,6 +661,10 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		if extraNote != "" {
 			httpx.SetNote(w, extraNote)
 		}
+		if assetCache != nil {
+			assetCache.PopulateAndServe(w, r, staticRoot, "/"+strings.TrimPrefix(rel, "/"), rel, fi, cacheCtrl, serveOpts)
+			return
+		}
 		static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, cacheCtrl, serveOpts)
 	}
 
@@ -503,7 +695,23 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		return true
 	}
 
+	sr := &ServerRuntime{
+		siteLabel:   siteLabel,
+		topPolicy:   headerPolicy,
+		quiet:       cfg.Quiet,
+		logFormat:   cfg.LogFormat,
+		limiter:     limiter,
+		connLimiter: connLimiter,
+		assetCache:  assetCache,
+		pools:       pools,
+		watcher:     watcher,
+		staticRoot:  staticRoot,
+	}
+
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sr.activeInFlight.Add(1)
+		defer sr.activeInFlight.Add(-1)
+
 		if sp.SuppressHSTS || cfg.HTTPS {
 			r = httpx.WithSuppressedHSTS(r)
 		}
@@ -511,6 +719,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		if handled {
 			return
 		}
+		defer ing.Release()
 
 		cp := ing.Path
 		cleanPath := cp.Clean()
@@ -519,6 +728,11 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 			foldedPath = ingress.FoldPathForScopeMatch(cleanPath)
 		}
 		clientIP := ing.Client.ClientIP
+
+		if enableMetrics && cleanPath == "/metrics" {
+			serveMetricsIfAuthorized(w, r, headerPolicy, mctx, clientIP, ing.ConsumedBasicAuth)
+			return
+		}
 
 		for _, pool := range pools {
 			if pool.MatchesCanonical(cp) {
@@ -573,12 +787,33 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		serveOpts := makeServeOpts(foldedPath, clientIP)
 
 		if ingress.MatchesAnyRoutePrefix(cp, sp.ImmutablePrefixes) {
-			if rel, fi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, cp); ok {
+			if assetCache != nil {
+				if assetCache.ServeCachedOrDisk(w, r, staticRoot, cp, "public, max-age=31536000, immutable", serveOpts) {
+					return
+				}
+			} else if rel, fi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, cp); ok {
 				static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, "public, max-age=31536000, immutable", serveOpts)
 				return
 			}
 			writeSiteNotFound(w, r, foldedPath, clientIP)
 			return
+		}
+
+		if assetCache != nil && !cp.HasTrailingSlash() {
+			lower := strings.ToLower(cleanPath)
+			isHTML := strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")
+			if !isHTML || envBundle == nil {
+				cc := "public, max-age=3600"
+				if isHTML || strings.HasSuffix(lower, "/version.json") {
+					cc = "no-cache"
+				}
+				if cleanPath == "/version.json" {
+					cc = "no-store"
+				}
+				if assetCache.TryServeHit(w, r, staticRoot, cp, cc, serveOpts) {
+					return
+				}
+			}
 		}
 
 		if rel, fi, ok := static.StatWithinRoot(staticRoot, rootReal, cp); ok {
@@ -595,6 +830,10 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				}
 				if cleanPath == "/version.json" {
 					cc = "no-store"
+				}
+				if assetCache != nil {
+					assetCache.PopulateAndServe(w, r, staticRoot, cleanPath, rel, fi, cc, serveOpts)
+					return
 				}
 				static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, cc, serveOpts)
 				return
@@ -652,7 +891,12 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 				envBundle.RootIndex.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
 				return
 			}
-			if idxRel, idxFi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
+			if assetCache != nil {
+				httpx.SetNote(w, "spa-fallback")
+				if assetCache.ServeCachedOrDisk(w, r, staticRoot, rootIndexCanonicalPath, "no-cache", serveOpts) {
+					return
+				}
+			} else if idxRel, idxFi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
 				httpx.SetNote(w, "spa-fallback")
 				static.ServeStaticFile(w, r, staticRoot, nil, idxRel, idxFi, "no-cache", serveOpts)
 				return
@@ -662,18 +906,13 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		writeSiteNotFound(w, r, foldedPath, clientIP)
 	})
 
+	var col *httpx.MetricsCollector
+	if mctx != nil {
+		col = mctx.collector
+	}
 	idResolver := makeIdentityResolver(cfg.TrustProxy, sp.TrustedNets)
-	handler := httpx.WrapAccessLogger(core, cfg.Quiet, cfg.LogFormat, idResolver)
+	sr.identityResolver = idResolver
+	sr.Handler = httpx.WrapAccessLoggerWithMetrics(core, cfg.Quiet, cfg.LogFormat, idResolver, col)
 
-	return &ServerRuntime{
-		Handler:          handler,
-		topPolicy:        headerPolicy,
-		quiet:            cfg.Quiet,
-		logFormat:        cfg.LogFormat,
-		identityResolver: idResolver,
-		limiter:          limiter,
-		pools:            pools,
-		watcher:          watcher,
-		staticRoot:       staticRoot,
-	}, nil
+	return sr, nil
 }

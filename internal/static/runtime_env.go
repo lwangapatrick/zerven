@@ -190,7 +190,11 @@ func (a *InMemoryAsset) ServeHTTPWithPolicy(w http.ResponseWriter, r *http.Reque
 func (a *InMemoryAsset) ServeErrorStatusWithPolicy(w http.ResponseWriter, r *http.Request, statusCode int, note string, policy *httpx.HeaderPolicy, foldedPath string, enableComp bool) {
 	hdr := w.Header()
 	policy.Effective().Apply(hdr, r, foldedPath, false)
-	hdr.Set("Cache-Control", "no-cache")
+	if statusCode >= 500 {
+		hdr.Set("Cache-Control", "no-store")
+	} else {
+		hdr.Set("Cache-Control", "no-cache")
+	}
 	hdr.Set("Content-Type", a.ContentType)
 
 	payload := a.Raw
