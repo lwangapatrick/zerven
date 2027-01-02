@@ -121,14 +121,14 @@ func remapUpstreamRedirectPath(upPath, targetBasePath, publicPrefix string, stri
 }
 
 // RewriteUpstreamLocation performs NGINX's `proxy_redirect default` inverse coordinate
-// transform on upstream 3xx/201 Location response headers:
-//   - Outbound requests set `Host: targetURL.Host` and remap `routePrefix -> targetURL.Path`.
-//   - When an upstream responds with `Location` pointing at `targetURL`'s authority (or an
-//     origin-relative `targetURL.Path` under `strip:`), RewriteUpstreamLocation translates it
-//     back to the client-facing `(clientProto, clientHost, routePrefix)` resolved by IngressGate,
-//     while leaving external redirects (e.g. OAuth providers, Stripe) and root-level SPA
-//     callbacks (`Location: /dashboard`) untouched.
+// transform on upstream 3xx/201 Location response headers.
 func RewriteUpstreamLocation(rawLoc string, targetURL *url.URL, routePrefix ingress.RoutePrefix, stripPrefix bool, clientProto, clientHost string) string {
+	return RewriteUpstreamLocationWithUnix(rawLoc, targetURL, false, routePrefix, stripPrefix, clientProto, clientHost)
+}
+
+// RewriteUpstreamLocationWithUnix rewrites upstream Location headers for both TCP and Unix-socket
+// backends (where outbound Host was aligned to clientHost or "localhost" over plain HTTP).
+func RewriteUpstreamLocationWithUnix(rawLoc string, targetURL *url.URL, isUnix bool, routePrefix ingress.RoutePrefix, stripPrefix bool, clientProto, clientHost string) string {
 	if rawLoc == "" || targetURL == nil {
 		return rawLoc
 	}
@@ -143,7 +143,22 @@ func RewriteUpstreamLocation(rawLoc string, targetURL *url.URL, routePrefix ingr
 	}
 
 	if locURL.Host != "" {
-		if !sameUpstreamAuthority(locURL, targetURL) {
+		matchedAuth := sameUpstreamAuthority(locURL, targetURL)
+		if !matchedAuth && isUnix {
+			// Unix-socket requests receive `Host: clientHost` (or "localhost") over plain HTTP.
+			locScheme := locURL.Scheme
+			if locScheme == "" {
+				locScheme = "http"
+			}
+			if strings.EqualFold(locScheme, "http") || strings.EqualFold(locScheme, "https") {
+				if clientHost != "" && canonicalAuthority(locScheme, locURL.Host) == canonicalAuthority(locScheme, clientHost) {
+					matchedAuth = true
+				} else if canonicalAuthority(locScheme, locURL.Host) == canonicalAuthority("http", "localhost") {
+					matchedAuth = true
+				}
+			}
+		}
+		if !matchedAuth {
 			return rawLoc
 		}
 		newPath, _ := remapUpstreamRedirectPath(locURL.Path, targetURL.Path, routePrefix.Clean(), stripPrefix, true)

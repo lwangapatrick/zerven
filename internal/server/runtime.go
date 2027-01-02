@@ -28,17 +28,21 @@ var (
 
 // ServerRuntime manages the HTTP handler and background resources for a single site or multi-vhost router.
 type ServerRuntime struct {
-	Handler     http.Handler
-	hostMatcher func(host string) bool
-	drainMu     sync.Mutex
-	draining    bool
-	inflight    int64
-	drainCond   *sync.Cond
-	limiter     *ingress.RateLimiter
-	pools       []*proxy.UpstreamPool
-	watcher     *static.FileWatcher
-	staticRoot  *os.Root
-	children    []*ServerRuntime
+	Handler          http.Handler
+	topPolicy        *httpx.HeaderPolicy
+	quiet            bool
+	logFormat        string
+	identityResolver httpx.IdentityResolver
+	hostMatcher      func(host string) bool
+	drainMu          sync.Mutex
+	draining         bool
+	inflight         int64
+	drainCond        *sync.Cond
+	limiter          *ingress.RateLimiter
+	pools            []*proxy.UpstreamPool
+	watcher          *static.FileWatcher
+	staticRoot       *os.Root
+	children         []*ServerRuntime
 }
 
 func (sr *ServerRuntime) tryAcquireRequest() bool {
@@ -196,6 +200,7 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 		children = append(children, rt)
 	}
 
+	idResolver := makeIdentityResolver(cfg.TrustProxy, plan.TrustedNets)
 	unmatchedHandler := httpx.WrapAccessLogger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cp, err := ingress.ParseCanonicalPath(r.URL.Path, r.URL.RawPath)
 		if err != nil {
@@ -214,7 +219,7 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 		w.Header().Set("Cache-Control", "no-store")
 		httpx.SetNote(w, "421-unconfigured-host")
 		http.Error(w, "421 misdirected request (unconfigured host)", http.StatusMisdirectedRequest)
-	}), cfg.Quiet, cfg.LogFormat, makeIdentityResolver(cfg.TrustProxy, plan.TrustedNets))
+	}), cfg.Quiet, cfg.LogFormat, idResolver)
 
 	router := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := httpx.NormalizeHostHeader(r.Host)
@@ -251,9 +256,13 @@ func buildVHostRuntimeFromPlan(plan *config.ServerPlan) (*ServerRuntime, error) 
 	}
 
 	return &ServerRuntime{
-		Handler:     router,
-		hostMatcher: hostMatcher,
-		children:    children,
+		Handler:          router,
+		topPolicy:        topPolicy,
+		quiet:            cfg.Quiet,
+		logFormat:        cfg.LogFormat,
+		identityResolver: idResolver,
+		hostMatcher:      hostMatcher,
+		children:         children,
 	}, nil
 }
 
@@ -283,6 +292,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		up.TrustedNets = sp.TrustedNets
 		up.MaxBodyBytes = cfg.MaxBodyBytes
 		up.MaxBodyBytesUnlimited = cfg.MaxBodyBytesUnlimited
+		up.ResponseHeaderTimeout = cfg.ProxyTimeout
 		up.WriteIdleTimeout = cfg.StreamWriteIdleTimeout
 		up.ReadIdleTimeout = cfg.StreamReadIdleTimeout
 	})
@@ -652,13 +662,18 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan) (*ServerRuntime, error) {
 		writeSiteNotFound(w, r, foldedPath, clientIP)
 	})
 
-	handler := httpx.WrapAccessLogger(core, cfg.Quiet, cfg.LogFormat, makeIdentityResolver(cfg.TrustProxy, sp.TrustedNets))
+	idResolver := makeIdentityResolver(cfg.TrustProxy, sp.TrustedNets)
+	handler := httpx.WrapAccessLogger(core, cfg.Quiet, cfg.LogFormat, idResolver)
 
 	return &ServerRuntime{
-		Handler:    handler,
-		limiter:    limiter,
-		pools:      pools,
-		watcher:    watcher,
-		staticRoot: staticRoot,
+		Handler:          handler,
+		topPolicy:        headerPolicy,
+		quiet:            cfg.Quiet,
+		logFormat:        cfg.LogFormat,
+		identityResolver: idResolver,
+		limiter:          limiter,
+		pools:            pools,
+		watcher:          watcher,
+		staticRoot:       staticRoot,
 	}, nil
 }

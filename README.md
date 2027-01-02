@@ -145,16 +145,16 @@ use the current working directory. An explicit flag wins regardless of argument 
 `-rewrite` or `-proxy` replaces that entire list with the rules from the command line.
 
 Use the flag names without the dash: `root`, `spa`, `list`, `dotfiles`, `gzip`, `cors`, `header`, `quiet`,
-`log-format`, `immutable`, `proxy`, `proxy-strip`, `lb-strategy`, `lb-health-path`,
+`log-format`, `immutable`, `proxy`, `proxy-strip`, `proxy-timeout`, `lb-strategy`, `lb-health-path`,
 `lb-health-interval`, `rewrite`, `basic-auth`, `rate`, `burst`, `trust-proxy`,
 `trusted-proxies`, `max-body-bytes`, `env-prefix`, `env-global`, `debug-headers`,
-`watch`, `https`, `tls-cert`, `tls-key`, and `sites`.
-Use string arrays for `immutable`, `proxy`, `rewrite`, `basic-auth`, `header`, and `trusted-proxies`, a duration string for
-`lb-health-interval`, and an optional `"sites": { "app.example.com": { ... }, "*.example.com": { ... } }`
+`watch`, `https`, `tls-cert`, `tls-key`, `http-redirect-addr`, `acme-webroot`, and `sites`.
+Use string arrays for `immutable`, `proxy`, `rewrite`, `basic-auth`, `header`, and `trusted-proxies`, duration strings for
+`lb-health-interval` and `proxy-timeout` (default `60s` upstream response-header deadline), listener-level `http-redirect-addr` (e.g. `":80"`) + optional `*os.Root`-confined `acme-webroot` (e.g. `"/var/www/certbot"`, serving strictly `/.well-known/acme-challenge/<base64url-token>` and returning `308 Permanent Redirect` to HTTPS for configured hosts or `421 Misdirected Request` for unknown `Host` headers), and an optional `"sites": { "app.example.com": { ... }, "*.example.com": { ... } }`
 map for multi-domain virtual hosting (with deterministic SNI & PEM renewal reloading).
 In `-spa` mode, unproxied `/api` and `/api/*` requests return `404` rather than `index.html` so misconfigured API routes fail visibly, while pre-rendered static-export subpages (`/pricing` → `pricing.html`, `/blog` → `blog.html` alongside `blog/*.html`) resolve directly before SPA fallback and receive RAM-cached `-env-prefix` `window.__ENV__` injection across every HTML page; in non-SPA static mode, `zerven` serves a static `/api/` directory normally, resolves extensionless clean `.html` URLs, and automatically serves `/404.html` (with HTTP status `404`, confined inside `*os.Root`) when present. Pass repeatable `-header '[/prefix/=]Header-Name: [value]'` rules (or `"header"` in `zerven.json`) to add or override response headers such as `Content-Security-Policy`, `Permissions-Policy`, or WASM `Cross-Origin-Opener-Policy`/`Cross-Origin-Embedder-Policy` (an empty value like `-header '/embed/=X-Frame-Options:'` suppresses a built-in default header).
-Send `SIGHUP` (`systemctl reload zerven`) to swap `zerven.json` atomically while draining in-flight requests on the previous runtime, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
-to pre-validate edits. Listener bind address/port (`-port`, `-addr`) and one-shot commands
+Send `SIGHUP` (`systemctl reload zerven`) to swap `zerven.json` atomically while draining in-flight requests on the previous runtime, run `zerven service -socket` for zero-capability (`CapabilityBoundingSet=`) `systemd` `LISTEN_FDS` socket activation across `:443` and `:80`, and run `zerven validate -config zerven.json` (`nginx -t` equivalent)
+to pre-validate edits. Primary listener bind address/port (`-port`, `-addr`) and one-shot commands
 (`init`, `trust`, `untrust`, `validate`, `service`, `from-nginx`, `hash-password`,
 `-precompress`, `-probe`) remain command-line flags. See **[docs/MIGRATING_FROM_NGINX.md](docs/MIGRATING_FROM_NGINX.md)** for full VM recipes.
 
@@ -173,9 +173,10 @@ Startup messages keep their usual text format.
 
 ### Reverse proxy, WebSockets & SSE streaming
 
-`-proxy /prefix/=http://host1:port[,http://host2:port]` turns `zerven` into a single-binary static frontend + backend API gateway with zero external config files:
+`-proxy /prefix/=http://host1:port[,unix:/run/app.sock]` turns `zerven` into a single-binary static frontend + backend API gateway with zero external config files:
 
-- **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
+- **TCP (`http://` / `https://`) & Unix Domain Socket (`unix:/abs/path.sock[:/base]`) Upstreams:** Pool across local or remote TCP backends and local Gunicorn / Uvicorn / Puma / PHP-FPM-HTTP / Node Unix sockets with zero loopback TCP port exposure, configurable `-proxy-timeout` response-header wait windows (default `60s`, e.g. `-proxy-timeout 3m` for long exports/LLM streams), and automatic outbound `Host` + symmetric `Location` redirect rewriting.
+- **WebSocket & Protocol Upgrades (`101 Switching Protocols`):** Transparently hijacks and bridges bidirectional WebSocket (`ws://` / `wss://`, including over Unix domain sockets) connections—even with text or `-log-format json` access logging enabled (recording `"status": 101`).
 - **Zero-Buffering SSE, Streaming APIs & Automatic JSON Gzip:** Flushes `text/event-stream` and chunked responses immediately (`FlushInterval = -1`) with a `60s` sliding per-chunk write deadline so idle SSE streams stay open indefinitely while stalled zero-window sockets fail cleanly, and transparently `gzip`-compresses eligible `>= 1 KiB` upstream JSON/text responses when `-gzip` is enabled (excluding SSE, WebSockets, pre-encoded payloads, and `Cache-Control: no-transform`).
 - **Canonical Front-Door Security & Trusted-Proxy-Gated Headers:** Canonicalizes every request path once at ingress (rejecting `%2F`, `\`, NUL, control bytes, and single/multi-encoded `..` with `400`, and collapsing `//` and `/./` before Basic Auth, rate limiting, rewrites, or proxying), enforces segment-boundary prefix matching across `-basic-auth`, `-proxy`, `-header`, and `-immutable`, strips Basic Auth `Authorization` headers consumed at the `zerven` edge before forwarding upstream, aligns the outbound `Host` header with the upstream target while preserving the client host in `X-Forwarded-Host` and symmetrically rewriting upstream `Location` redirect headers back to the client-facing origin/prefix (`proxy_redirect default`), strips URL-override headers (`X-Original-URL`, `X-Rewrite-URL`, `Forwarded`, `CF-Connecting-IP`) unconditionally, and enforces a **10 MiB default request-body limit** on proxied requests (pass `-max-body-bytes 0` for unlimited streaming, and `-trusted-proxies 127.0.0.1/32,10.0.0.0/8` to trust forwarding headers only from explicit L7 CIDRs).
 - **Optional Path-Prefix Stripping (`-proxy-strip` or `strip:`):** Pass `-proxy-strip` globally (or prefix an individual rule with `strip:/api/=https://api.example.com`) to rewrite `/api/users?page=2` → `/users?page=2` upstream (Nginx trailing-slash `proxy_pass` behavior).

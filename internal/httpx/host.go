@@ -91,3 +91,30 @@ func ResolveListenAddr(addrFlag string, portFlag int) string {
 	}
 	return net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(portFlag))
 }
+
+// ParseListenAddr validates and normalizes an explicit TCP listen address (such as ":80",
+// "80", "127.0.0.1:8080", or "[::]:80") into host:port form with port in 1..65535.
+func ParseListenAddr(raw string) (normalized string, port int, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0, errors.New("empty listen address")
+	}
+	if p, pErr := strconv.Atoi(s); pErr == nil {
+		if p < 1 || p > 65535 {
+			return "", 0, fmt.Errorf("listen port %d out of range (1..65535)", p)
+		}
+		return fmt.Sprintf(":%d", p), p, nil
+	}
+	host, portStr, splitErr := net.SplitHostPort(s)
+	if splitErr != nil {
+		return "", 0, fmt.Errorf("invalid listen address %q: %w", raw, splitErr)
+	}
+	p, pErr := strconv.Atoi(portStr)
+	if pErr != nil || p < 1 || p > 65535 {
+		return "", 0, fmt.Errorf("invalid listen port %q in %q (expected 1..65535)", portStr, raw)
+	}
+	if host == "" {
+		return fmt.Sprintf(":%d", p), p, nil
+	}
+	return net.JoinHostPort(host, strconv.Itoa(p)), p, nil
+}
