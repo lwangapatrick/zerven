@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -55,7 +56,7 @@ func auditServerBlock(res *NginxImportResult, sb nginxStmt, upstreams map[string
 		case "location":
 			auditLocationBlock(res, st, &sv.cfg, upstreams, connZones, &sv)
 		default:
-			auditCommonDirective(res, st, &sv.cfg, "/", upstreams, connZones, &sv)
+			auditCommonDirective(res, st, &sv.cfg, "/", "", upstreams, connZones, &sv)
 		}
 	}
 
@@ -285,7 +286,7 @@ func auditLocationBlock(res *NginxImportResult, locStmt nginxStmt, cfg *exported
 			auditLocationBlock(res, lst, cfg, upstreams, connZones, sv)
 			continue
 		}
-		auditCommonDirective(res, lst, cfg, locPrefix, upstreams, connZones, sv)
+		auditCommonDirective(res, lst, cfg, locPrefix, locMod, upstreams, connZones, sv)
 	}
 }
 
@@ -393,7 +394,7 @@ func auditListenDirective(res *NginxImportResult, st nginxStmt, sv *nginxServerI
 		fmt.Sprintf("listener (%s, %s) is selected via '-addr %s' or systemd ExecStart rather than zerven.json", target, modeTag, target))
 }
 
-func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix string, upstreams map[string]parsedUpstream, connZones map[string]string, sv *nginxServerIR) {
+func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSONConfig, locPrefix, locMod string, upstreams map[string]parsedUpstream, connZones map[string]string, sv *nginxServerIR) {
 	if len(st.Args) == 0 {
 		return
 	}
@@ -434,12 +435,12 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		auditListenDirective(res, st, sv)
 
 	case "root":
-		if cfg != nil && len(st.Args) >= 2 && (locPrefix == "/" || cfg.Root == "") {
+		if cfg != nil && len(st.Args) >= 2 && locPrefix == "/" && locMod == "" {
 			cfg.Root = st.Args[1]
 			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("root=%q", cfg.Root), "static document root")
 		} else {
 			res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
-				fmt.Sprintf("per-location root override inside %q has no per-path root field in zerven.json", locPrefix))
+				fmt.Sprintf("per-location root inside %q maps to <root>%s... in NGINX and cannot be promoted safely to site-wide root", locPrefix, locPrefix))
 		}
 
 	case "alias":
@@ -626,9 +627,22 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		if cfg != nil && locPrefix != "/" && !strings.ContainsAny(locPrefix, "$()*+?[]") && len(st.Args) >= 3 &&
 			(st.Args[1] == "301" || st.Args[1] == "302" || st.Args[1] == "307" || st.Args[1] == "308") &&
 			!strings.Contains(st.Args[2], "$") {
-			rule := fmt.Sprintf("^%s$=%s:%s", locPrefix, st.Args[2], st.Args[1])
+			quoted := regexp.QuoteMeta(locPrefix)
+			if locMod == "=" {
+				rule := fmt.Sprintf("^%s$=%s:%s", quoted, st.Args[2], st.Args[1])
+				cfg.Rewrite = append(cfg.Rewrite, rule)
+				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("rewrite=%q", rule), "translated exact-location static redirect return")
+				return
+			}
+			rule := fmt.Sprintf("^%s.*$=%s:%s", quoted, st.Args[2], st.Args[1])
 			cfg.Rewrite = append(cfg.Rewrite, rule)
-			res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("rewrite=%q", rule), "translated static redirect return")
+			status := NginxStatusConverted
+			note := "translated prefix-location static redirect return"
+			if !strings.HasSuffix(locPrefix, "/") {
+				status = NginxStatusConvertedWithDiff
+				note = "translated NGINX non-slash prefix redirect (matches " + locPrefix + "* string prefix; add trailing '/' if segment boundary intended)"
+			}
+			res.addItem(st.File, st.Line, st.Args, status, fmt.Sprintf("rewrite=%q", rule), note)
 			return
 		}
 		res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
@@ -695,7 +709,8 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 	case "add_header", "expires":
 		joined := strings.ToLower(strings.Join(st.Args[1:], " "))
 		isExpiresOneYear := name == "expires" && len(st.Args) >= 2 && (strings.EqualFold(st.Args[1], "max") || strings.EqualFold(st.Args[1], "1y") || strings.EqualFold(st.Args[1], "365d"))
-		isCacheImmutable := strings.Contains(joined, "immutable") || strings.Contains(joined, "max-age=31536000")
+		isCacheControlHeader := name == "add_header" && len(st.Args) >= 3 && strings.EqualFold(strings.TrimSpace(st.Args[1]), "Cache-Control")
+		isCacheImmutable := isCacheControlHeader && (strings.Contains(joined, "immutable") || strings.Contains(joined, "max-age=31536000"))
 		if cfg != nil && locPrefix != "/" && (isExpiresOneYear || isCacheImmutable) {
 			imm := ensureTrailingSlash(locPrefix)
 			cfg.Immutable = appendUniqueStr(cfg.Immutable, imm)
@@ -749,6 +764,12 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 
 	case "allow", "deny":
 		if cfg != nil && len(st.Args) == 2 {
+			if locPrefix != "/" && (locMod == "=" || !strings.HasSuffix(locPrefix, "/")) {
+				res.addItem(st.File, st.Line, st.Args, NginxStatusManualReview, "",
+					fmt.Sprintf("NGINX %q inside non-slash or exact location %q has string-prefix/exact semantics whereas zerven '/prefix/=' matches path segments — add a trailing '/' (%q) or review sibling paths manually",
+						name, locPrefix, ensureTrailingSlash(locPrefix)))
+				return
+			}
 			target := strings.TrimSpace(st.Args[1])
 			if !strings.HasPrefix(strings.ToLower(target), "unix:") {
 				rule := name + " " + target
@@ -762,6 +783,17 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 				}
 				if prefixOK {
 					if _, aclErr := ingress.ParseIPAccessControl([]string{rule}); aclErr == nil {
+						// In NGINX, a server block's own allow/deny list replaces (rather than appends to) http-level allow/deny rules.
+						if sv != nil && locPrefix == "/" && locMod == "" && !sv.sawServerIPACL {
+							var scopedOnly []string
+							for _, existing := range cfg.IPACL {
+								if strings.HasPrefix(existing, "/") {
+									scopedOnly = append(scopedOnly, existing)
+								}
+							}
+							cfg.IPACL = scopedOnly
+							sv.sawServerIPACL = true
+						}
 						cfg.IPACL = append(cfg.IPACL, rule)
 						res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("ip-acl=%q", rule),
 							"translated ordered IPv4/IPv6/CIDR access rule (evaluated against resolved ClientIdentity honoring trusted-proxies)")
@@ -781,8 +813,13 @@ func auditCommonDirective(res *NginxImportResult, st nginxStmt, cfg *exportedJSO
 		if cfg != nil && len(st.Args) >= 2 {
 			if nBytes, ok := parseNginxByteSize(st.Args[1]); ok {
 				mergeServerMaxBodyOverride(&cfg.MaxBodyBytes, nBytes)
-				res.addItem(st.File, st.Line, st.Args, NginxStatusConverted, fmt.Sprintf("max-body-bytes=%d", nBytes),
-					"enforced request body size cap on reverse-proxied requests")
+				status := NginxStatusConverted
+				note := "enforced request body size cap on reverse-proxied requests"
+				if locPrefix != "/" {
+					status = NginxStatusConvertedWithDiff
+					note = "mapped location client_max_body_size into site-wide max-body-bytes (widest route cap in server block wins)"
+				}
+				res.addItem(st.File, st.Line, st.Args, status, fmt.Sprintf("max-body-bytes=%d", nBytes), note)
 				return
 			}
 		}

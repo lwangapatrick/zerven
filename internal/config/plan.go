@@ -230,6 +230,9 @@ func CompileSingleSitePlan(scope string, cfg Config, allowProxyOnly, emitRuntime
 	if authGuard.HasLegacySHA256() {
 		warnings = append(warnings, fmt.Sprintf("%sbasic-auth uses unsalted 'sha256:' digest(s); migrate to salted 600k-iter PBKDF2 via 'zerven hash-password'", scope))
 	}
+	if cfg.SPAMode && (ipACL.HasScopedPrefix("/index.html") || authGuard.HasScopedPrefix("/index.html")) {
+		warnings = append(warnings, fmt.Sprintf("%srule scoped to '/index.html=' under -spa governs the SPA shell across '/' and fallback routes; prefer site-wide '/' scope for clarity", scope))
+	}
 
 	if strings.TrimSpace(cfg.EnvPrefix) != "" {
 		if _, err := static.ValidateEnvPrefixes(cfg.EnvPrefix); err != nil {

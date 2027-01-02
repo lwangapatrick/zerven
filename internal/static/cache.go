@@ -316,7 +316,7 @@ func (c *StaticAssetCache) populateEntry(staticRoot *os.Root, relPath string, fi
 		for slot, def := range sidecarSlotDefs {
 			scRel := relPath + def.ext
 			scLfi, err := staticRoot.Lstat(scRel)
-			if err != nil || !scLfi.Mode().IsRegular() {
+			if err != nil || !scLfi.Mode().IsRegular() || !isSidecarFreshForRaw(scLfi.ModTime(), fi.ModTime()) {
 				continue
 			}
 			if !isTimestampSettled(scLfi.ModTime()) {

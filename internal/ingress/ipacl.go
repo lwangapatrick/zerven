@@ -31,8 +31,9 @@ func (r ipACLRule) matches(addr netip.Addr) bool {
 }
 
 type ipACLScope struct {
-	prefix RoutePrefix
-	rules  []ipACLRule
+	prefix       RoutePrefix
+	foldedPrefix RoutePrefix
+	rules        []ipACLRule
 }
 
 // IPAccessControl enforces first-match-wins IPv4/IPv6/CIDR allow & deny rules,
@@ -137,13 +138,14 @@ func ParseIPAccessControl(specs []string) (*IPAccessControl, error) {
 			global = append(global, rule)
 			continue
 		}
-		key := rp.Clean()
+		key := FoldPathForScopeMatch(rp.Clean())
 		idx, exists := scopeIndex[key]
 		if !exists {
 			idx = len(scoped)
 			scopeIndex[key] = idx
 			scoped = append(scoped, ipACLScope{
-				prefix: rp,
+				prefix:       rp,
+				foldedPrefix: RoutePrefix{clean: key},
 			})
 		}
 		scoped[idx].rules = append(scoped[idx].rules, rule)
@@ -160,6 +162,17 @@ func ParseIPAccessControl(specs []string) (*IPAccessControl, error) {
 }
 
 func evaluateIPACLRules(rules []ipACLRule, addr netip.Addr) bool {
+	if !addr.IsValid() {
+		for _, r := range rules {
+			if r.matchAll {
+				return r.action == ipACLAllow
+			}
+			if r.action == ipACLDeny {
+				return false
+			}
+		}
+		return true
+	}
 	for _, r := range rules {
 		if r.matches(addr) {
 			return r.action == ipACLAllow
@@ -170,15 +183,27 @@ func evaluateIPACLRules(rules []ipACLRule, addr netip.Addr) bool {
 
 func (acl *IPAccessControl) rulesForPath(cp CanonicalPath) []ipACLRule {
 	if len(acl.scoped) > 0 {
-		folded := FoldPathForScopeMatch(cp.Clean())
-		foldedCP, fErr := ParseCanonicalPath(folded, "")
+		folded := CanonicalPath{clean: FoldPathForScopeMatch(cp.Clean())}
 		for i := range acl.scoped {
-			if acl.scoped[i].prefix.Matches(cp) || (fErr == nil && acl.scoped[i].prefix.Matches(foldedCP)) {
+			if acl.scoped[i].prefix.Matches(cp) || acl.scoped[i].foldedPrefix.Matches(folded) {
 				return acl.scoped[i].rules
 			}
 		}
 	}
 	return acl.global
+}
+
+// HasScopedPrefix reports whether acl declares a scoped rule matching foldedCleanPrefix (e.g. "/index.html").
+func (acl *IPAccessControl) HasScopedPrefix(foldedCleanPrefix string) bool {
+	if acl == nil {
+		return false
+	}
+	for i := range acl.scoped {
+		if acl.scoped[i].foldedPrefix.Clean() == foldedCleanPrefix {
+			return true
+		}
+	}
+	return false
 }
 
 // Allows reports whether clientIP is permitted to access cp under acl.
@@ -192,6 +217,9 @@ func (acl *IPAccessControl) Allows(cp CanonicalPath, clientIP string) bool {
 	}
 	var addr netip.Addr
 	if trimmed := strings.Trim(strings.TrimSpace(clientIP), "[]"); trimmed != "" {
+		if pct := strings.IndexByte(trimmed, '%'); pct > 0 {
+			trimmed = trimmed[:pct]
+		}
 		if parsed, err := netip.ParseAddr(trimmed); err == nil {
 			addr = parsed.Unmap()
 		}

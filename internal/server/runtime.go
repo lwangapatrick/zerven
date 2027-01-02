@@ -670,7 +670,29 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 		static.ServeStaticFile(w, r, staticRoot, nil, rel, fi, cacheCtrl, serveOpts)
 	}
 
-	tryServeCleanHTML := func(w http.ResponseWriter, r *http.Request, cp ingress.CanonicalPath, foldedPath, clientIP string, serveOpts static.ServeOptions) bool {
+	authorizeResolvedStaticTarget := func(w http.ResponseWriter, r *http.Request, targetCP ingress.CanonicalPath, clientIP string) (string, bool) {
+		foldedTarget := ingress.FoldPathForScopeMatch(targetCP.Clean())
+		if sp.IPACL != nil && !sp.IPACL.Allows(targetCP, clientIP) {
+			headerPolicy.Apply(w.Header(), r, foldedTarget, false)
+			w.Header().Set("Cache-Control", "no-store")
+			httpx.SetNote(w, "403-ip-acl")
+			http.Error(w, "403 forbidden", http.StatusForbidden)
+			return foldedTarget, true
+		}
+		if sp.AuthGuard != nil {
+			dec := sp.AuthGuard.AuthorizeIngress(r, targetCP, clientIP)
+			if !dec.Authorized {
+				writeCleanURLAuthDenied(w, r, foldedTarget, dec)
+				return foldedTarget, true
+			}
+			if dec.MatchedScope && dec.User != "" {
+				httpx.SetAccessIdentity(w, "", "", dec.User)
+			}
+		}
+		return foldedTarget, false
+	}
+
+	tryServeCleanHTML := func(w http.ResponseWriter, r *http.Request, cp ingress.CanonicalPath, clientIP string) bool {
 		clean := cp.Clean()
 		if clean == "/" || cp.HasTrailingSlash() || path.Ext(clean) != "" {
 			return false
@@ -683,17 +705,11 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 		if !ok {
 			return false
 		}
-		if sp.AuthGuard != nil {
-			dec := sp.AuthGuard.AuthorizeIngress(r, htmlCP, clientIP)
-			if !dec.Authorized {
-				writeCleanURLAuthDenied(w, r, ingress.FoldPathForScopeMatch(htmlCP.Clean()), dec)
-				return true
-			}
-			if dec.MatchedScope && dec.User != "" {
-				httpx.SetAccessIdentity(w, "", "", dec.User)
-			}
+		foldedHTML, denied := authorizeResolvedStaticTarget(w, r, htmlCP, clientIP)
+		if denied {
+			return true
 		}
-		serveHTMLFileEntry(w, r, htmlRel, htmlFi, "no-cache", "clean-html", foldedPath, clientIP, serveOpts)
+		serveHTMLFileEntry(w, r, htmlRel, htmlFi, "no-cache", "clean-html", foldedHTML, clientIP, makeServeOpts(foldedHTML, clientIP))
 		return true
 	}
 
@@ -772,7 +788,15 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 		}
 
 		if (cleanPath == "/" || cleanPath == "/index.html") && envBundle != nil && envBundle.RootIndex != nil && !cfg.Watch {
-			envBundle.RootIndex.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
+			effFolded := foldedPath
+			if cleanPath == "/" {
+				var denied bool
+				effFolded, denied = authorizeResolvedStaticTarget(w, r, rootIndexCanonicalPath, clientIP)
+				if denied {
+					return
+				}
+			}
+			envBundle.RootIndex.ServeHTTPWithPolicy(w, r, headerPolicy, effFolded, cfg.EnableCompression)
 			return
 		}
 
@@ -846,7 +870,7 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 				if cleanPath != "/" && !cp.HasTrailingSlash() {
 					// Next.js / Astro / VitePress sibling layout (`out/blog.html` + `out/blog/post.html` without `out/blog/index.html`):
 					// serve `blog.html` directly instead of redirecting `301 -> /blog/` into a missing directory index.
-					if !hasIdx && !cfg.DirListing && tryServeCleanHTML(w, r, cp, foldedPath, clientIP, serveOpts) {
+					if !hasIdx && !cfg.DirListing && tryServeCleanHTML(w, r, cp, clientIP) {
 						return
 					}
 					target := cleanPath + "/"
@@ -860,7 +884,11 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 					return
 				}
 				if hasIdx {
-					serveHTMLFileEntry(w, r, idxRel, idxFi, "no-cache", "", foldedPath, clientIP, serveOpts)
+					foldedIdx, denied := authorizeResolvedStaticTarget(w, r, indexCP, clientIP)
+					if denied {
+						return
+					}
+					serveHTMLFileEntry(w, r, idxRel, idxFi, "no-cache", "", foldedIdx, clientIP, makeServeOpts(foldedIdx, clientIP))
 					return
 				}
 				if cfg.DirListing {
@@ -875,32 +903,37 @@ func buildSiteRuntimeFromPlan(sp *config.SitePlan, siteLabel string, enableMetri
 			}
 		}
 
-		if tryServeCleanHTML(w, r, cp, foldedPath, clientIP, serveOpts) {
+		if tryServeCleanHTML(w, r, cp, clientIP) {
 			return
 		}
 
 		if cfg.SPAMode && !static.IsNonHTMLStaticAssetPath(cp) {
+			foldedSPA, denied := authorizeResolvedStaticTarget(w, r, rootIndexCanonicalPath, clientIP)
+			if denied {
+				return
+			}
+			spaServeOpts := makeServeOpts(foldedSPA, clientIP)
 			if cfg.Watch {
 				if idxFile, _, _, ok := static.OpenRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
 					defer func() { _ = idxFile.Close() }()
 					httpx.SetNote(w, "spa-fallback")
-					serveWatchHTML(w, r, idxFile, foldedPath, clientIP)
+					serveWatchHTML(w, r, idxFile, foldedSPA, clientIP)
 					return
 				}
 			}
 			if envBundle != nil && envBundle.RootIndex != nil {
 				httpx.SetNote(w, "spa-fallback")
-				envBundle.RootIndex.ServeHTTPWithPolicy(w, r, headerPolicy, foldedPath, cfg.EnableCompression)
+				envBundle.RootIndex.ServeHTTPWithPolicy(w, r, headerPolicy, foldedSPA, cfg.EnableCompression)
 				return
 			}
 			if assetCache != nil {
 				httpx.SetNote(w, "spa-fallback")
-				if assetCache.ServeCachedOrDisk(w, r, staticRoot, rootIndexCanonicalPath, "no-cache", serveOpts) {
+				if assetCache.ServeCachedOrDisk(w, r, staticRoot, rootIndexCanonicalPath, "no-cache", spaServeOpts) {
 					return
 				}
 			} else if idxRel, idxFi, ok := static.StatRegularFileWithinRoot(staticRoot, rootReal, rootIndexCanonicalPath); ok {
 				httpx.SetNote(w, "spa-fallback")
-				static.ServeStaticFile(w, r, staticRoot, nil, idxRel, idxFi, "no-cache", serveOpts)
+				static.ServeStaticFile(w, r, staticRoot, nil, idxRel, idxFi, "no-cache", spaServeOpts)
 				return
 			}
 		}

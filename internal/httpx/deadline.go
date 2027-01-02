@@ -173,7 +173,12 @@ func (sw *SlidingWriteDeadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, err
 	if !ok {
 		return nil, nil, errors.New("underlying ResponseWriter does not support http.Hijacker")
 	}
-	return h.Hijack()
+	conn, brw, err := h.Hijack()
+	if err == nil && conn != nil {
+		// Clear HTTP request/response deadlines only once an actual 101 Switching Protocols upgrade hijacks the socket.
+		_ = conn.SetDeadline(time.Time{})
+	}
+	return conn, brw, err
 }
 
 func (sw *SlidingWriteDeadlineWriter) Unwrap() http.ResponseWriter {

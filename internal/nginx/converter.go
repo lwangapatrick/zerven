@@ -73,6 +73,7 @@ type nginxServerIR struct {
 	listenerKeys     map[string]bool
 	hasSSLListener   bool
 	hasDefaultServer bool
+	sawServerIPACL   bool
 	explicitTLSCert  string
 	explicitTLSKey   string
 	tlsCertItemIdx   int
@@ -301,7 +302,7 @@ func convertNginxAST(ast []nginxStmt, baseDir string, inStack map[string]bool) (
 			"proxy_next_upstream", "proxy_next_upstream_tries", "proxy_next_upstream_timeout",
 			"open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses", "open_file_cache_errors",
 			"allow", "deny":
-			auditCommonDirective(res, st, &httpDefaults, "/", upstreams, connZones, nil)
+			auditCommonDirective(res, st, &httpDefaults, "/", "", upstreams, connZones, nil)
 		case "map", "geo", "split_clients":
 			auditManualSubtree(res, st,
 				fmt.Sprintf("%s dynamic variable mapping has no declarative zerven equivalent — review dependent routes manually", st.Args[0]),

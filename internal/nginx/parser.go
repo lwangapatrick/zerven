@@ -103,7 +103,12 @@ func tokenizeNginx(src string) ([]nginxToken, error) {
 	return tokens, nil
 }
 
-func parseNginxBlock(tokens []nginxToken, pos *int, topLevel bool, file string) ([]nginxStmt, error) {
+const maxNginxBlockDepth = 64
+
+func parseNginxBlock(tokens []nginxToken, pos *int, topLevel bool, file string, depth int) ([]nginxStmt, error) {
+	if depth > maxNginxBlockDepth {
+		return nil, fmt.Errorf("%s: maximum block nesting depth (%d) exceeded", filepath.Base(file), maxNginxBlockDepth)
+	}
 	var stmts []nginxStmt
 	var args []string
 	stmtLine := 1
@@ -145,7 +150,7 @@ func parseNginxBlock(tokens []nginxToken, pos *int, topLevel bool, file string) 
 				args = nil
 				continue
 			}
-			child, err := parseNginxBlock(tokens, pos, false, file)
+			child, err := parseNginxBlock(tokens, pos, false, file, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -196,7 +201,7 @@ func ConvertNginxFiles(paths []string) (*NginxImportResult, error) {
 			return nil, fmt.Errorf("%s: %w", p, err)
 		}
 		pos := 0
-		stmts, err := parseNginxBlock(toks, &pos, true, p)
+		stmts, err := parseNginxBlock(toks, &pos, true, p, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -211,7 +216,7 @@ func ConvertNginxString(src, baseDir string) (*NginxImportResult, error) {
 		return nil, err
 	}
 	pos := 0
-	stmts, err := parseNginxBlock(toks, &pos, true, "nginx.conf")
+	stmts, err := parseNginxBlock(toks, &pos, true, "nginx.conf", 0)
 	if err != nil {
 		return nil, err
 	}
@@ -240,6 +245,9 @@ func isIgnoredIncludeArtifact(path string) bool {
 }
 
 func expandNginxIncludes(res *NginxImportResult, stmts []nginxStmt, stState *includeExpandState, depth int) ([]nginxStmt, error) {
+	if depth > maxNginxBlockDepth {
+		return nil, fmt.Errorf("maximum include/block nesting depth (%d) exceeded", maxNginxBlockDepth)
+	}
 	var out []nginxStmt
 	for _, st := range stmts {
 		if len(st.Args) == 0 {
@@ -372,7 +380,7 @@ func expandNginxIncludes(res *NginxImportResult, stmts []nginxStmt, stState *inc
 				return nil, fmt.Errorf("%s: %w", m, tErr)
 			}
 			p2 := 0
-			incAST, pErr := parseNginxBlock(incToks, &p2, true, m)
+			incAST, pErr := parseNginxBlock(incToks, &p2, true, m, depth+1)
 			if pErr != nil {
 				return nil, pErr
 			}
